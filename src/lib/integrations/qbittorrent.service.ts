@@ -3,7 +3,7 @@
  * Documentation: documentation/phase3/qbittorrent.md
  */
 
-import axios, { AxiosInstance } from 'axios';
+import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import { RMAB_USER_AGENT } from '../utils/user-agent';
 import https from 'https';
 import path from 'path';
@@ -11,7 +11,13 @@ import { DOWNLOAD_CLIENT_TIMEOUT } from '../constants/download-timeouts';
 import * as parseTorrentModule from 'parse-torrent';
 import FormData from 'form-data';
 import { RMABLogger } from '../utils/logger';
+import { DownloadSourceTimeoutError, fetchDownloadSource, type SourceAuth } from './download-source';
+import { INVALID_TORRENT_FILE, isWellFormedTorrentFile } from './torrent-file-check';
+import { urlForLog } from '../utils/prowlarr-url';
 import { PathMapper, PathMappingConfig } from '../utils/path-mapper';
+import { ownsCategory, sameCategory } from '../utils/download-category';
+import { qbittorrentProbeList } from './torrent-probe';
+import { acceptedAddId, candidateIds, decodedMagnet, findTorrent, lookupTorrent, magnetHashes, normalizeTorrentId, SharedRequest, TorrentHashes, TorrentIdMap, torrentFileHashes, TorrentListUnavailableError, validTorrentId } from './qbittorrent-ids';
 import {
   IDownloadClient,
   DownloadClientType,
@@ -19,8 +25,11 @@ import {
   DownloadInfo,
   DownloadStatus,
   AddDownloadOptions,
+  AddDownloadResult,
+  DownloadProbe,
   ConnectionTestResult,
   DownloadSourceError,
+  UnusableDownloadSourceError,
 } from '../interfaces/download-client.interface';
 
 // Handle both ESM and CommonJS imports
@@ -29,16 +38,37 @@ const parseTorrent = (parseTorrentModule as any).default || parseTorrentModule;
 // Module-level logger
 const logger = RMABLogger.create('QBittorrent');
 
+/**
+ * Where an add puts the files (#326). Normally Automatic Torrent Management (`autoTMM`) with no
+ * `savepath`: the category's save path (set by ensureCategory) applies, and qBittorrent keeps its
+ * "incomplete downloads" folder. Without `autoTMM` the user's default mode applies, and Manual
+ * mode ignores the category path. When the category could not be ensured its path is unknown
+ * (Automatic mode would use the default folder plus the category name), so the add names the
+ * download folder itself in Manual mode. `autoTMM` needs qBittorrent 4.1.5+ (Web API 2.2.0).
+ */
+function placementFields(savePath?: string): Record<string, string> {
+  return savePath === undefined ? { autoTMM: 'true' } : { autoTMM: 'false', savepath: savePath };
+}
+
+type QbitCategory = { savePath?: string; save_path?: string };
+
+/** qBittorrent's category map; any other body (a proxy page, an array) is not a list and throws */
+function qbitCategoryMap(data: unknown): Record<string, QbitCategory> {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Unrecognised qBittorrent category list');
+  return data as Record<string, QbitCategory>;
+}
+
 export interface AddTorrentOptions {
   category?: string;
   tags?: string[];
   paused?: boolean;
   skipChecking?: boolean;
-  sourceHeaders?: Record<string, string>;
+  sourceAuth?: SourceAuth;
 }
 
 export interface TorrentInfo {
-  hash: string;
+  hash: string; // qBittorrent's ID: v1 info hash, or truncated v2 for hybrid/v2 (libtorrent 2)
+  infohash_v1?: string; // 4.4+; '' for v2-only torrents
   name: string;
   size: number;
   progress: number; // 0.0 to 1.0
@@ -114,9 +144,12 @@ export class QBittorrentService implements IDownloadClient {
   private authOptional: boolean;
   private defaultSavePath: string;
   private defaultCategory: string;
+  private categoryOwned: boolean;
   private disableSSLVerify: boolean;
   private httpsAgent?: https.Agent;
   private pathMappingConfig: PathMappingConfig;
+  private knownIds = new TorrentIdMap(); // stored ID → the client's current ID
+  private fullList = new SharedRequest<AxiosResponse>(); // one unfiltered /torrents/info at a time
 
   constructor(
     baseUrl: string,
@@ -125,7 +158,8 @@ export class QBittorrentService implements IDownloadClient {
     defaultSavePath: string = '/downloads',
     defaultCategory: string = 'readmeabook',
     disableSSLVerify: boolean = false,
-    pathMappingConfig?: PathMappingConfig
+    pathMappingConfig?: PathMappingConfig,
+    categoryOwned: boolean = true // false: the category already existed; never created or re-pathed
   ) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.username = username;
@@ -133,6 +167,7 @@ export class QBittorrentService implements IDownloadClient {
     this.authOptional = !username && !password;
     this.defaultSavePath = defaultSavePath;
     this.defaultCategory = defaultCategory;
+    this.categoryOwned = categoryOwned;
     this.disableSSLVerify = disableSSLVerify;
     this.pathMappingConfig = pathMappingConfig || { enabled: false, remotePath: '', localPath: '' };
 
@@ -257,35 +292,55 @@ export class QBittorrentService implements IDownloadClient {
   /**
    * Add torrent (magnet link or file URL) - Enterprise Implementation
    */
-  async addTorrent(url: string, options?: AddTorrentOptions, retried = false): Promise<string> {
+  async addTorrent(url: string, options?: AddTorrentOptions, retried = false): Promise<AddDownloadResult> {
     // Validate URL parameter
     if (!url || typeof url !== 'string' || url.trim() === '') {
       logger.error('Invalid download URL', { url });
       throw new Error('Invalid download URL: URL is required and must be a non-empty string');
     }
+    return this.addSource(url, options, retried);
+  }
 
+  /** A .torrent file's own bytes (admin Add Torrent): the same add as addDownload, sent as they are */
+  async addTorrentData(data: Buffer, options?: AddDownloadOptions): Promise<AddDownloadResult> {
+    return this.addSource(data, this.torrentOptions(options));
+  }
+
+  /** Shared by addTorrent and addTorrentData: login, category (owned or not), the add, one re-login on 403 */
+  private async addSource(source: string | Buffer, options?: AddTorrentOptions, retried = false): Promise<AddDownloadResult> {
     // Ensure we're authenticated
     if (!this.cookie && !this.authOptional) {
       await this.login();
     }
 
     try {
-      const category = options?.category || this.defaultCategory;
+      const requested = options?.category || this.defaultCategory;
 
-      // Ensure category exists
-      await this.ensureCategory(category);
+      // Ensure category exists (the client's spelling comes back); if it can't be, or it is not
+      // ReadMeABook's own, the add names the folder itself (Manual mode)
+      const ensured = await this.ensureCategory(requested);
+      const category = ensured || requested;
+      const savePath = ensured ? undefined : this.remoteSavePath();
 
-      // Determine if this is a magnet link or .torrent file URL
-      if (url.startsWith('magnet:')) {
+      // Determine if this is a .torrent file's bytes, a magnet link or a .torrent file URL
+      if (Buffer.isBuffer(source)) {
+        return await this.uploadTorrentData(source, category, options, savePath);
+      } else if (source.startsWith('magnet:')) {
         logger.info('[QBittorrent] Detected magnet link');
-        return await this.addMagnetLink(url, category, options);
+        return await this.addMagnetLink(source, category, options, savePath);
       } else {
         logger.info('[QBittorrent] Detected .torrent file URL');
-        return await this.addTorrentFile(url, category, options);
+        return await this.addTorrentFile(source, category, options, savePath);
       }
     } catch (error) {
-      // Preserve source/indexer failures so the processor can try another release.
-      if (error instanceof DownloadSourceError) {
+      // Preserve source/indexer failures so the processor can try another release
+      // (unusable source) or Bull can retry (fetch deadline).
+      if (
+        error instanceof DownloadSourceError ||
+        error instanceof UnusableDownloadSourceError ||
+        error instanceof DownloadSourceTimeoutError ||
+        error instanceof TorrentListUnavailableError // a client error: the request retries, no other release
+      ) {
         throw error;
       }
 
@@ -295,7 +350,7 @@ export class QBittorrentService implements IDownloadClient {
       if (!retried && !this.authOptional && axios.isAxiosError(error) && error.response?.status === 403) {
         logger.info('[QBittorrent] Session expired, re-authenticating...');
         await this.login();
-        return this.addTorrent(url, options, true);
+        return this.addSource(source, options, true);
       }
 
       // Preserve the underlying cause in the message — download processors
@@ -307,43 +362,112 @@ export class QBittorrentService implements IDownloadClient {
     }
   }
 
+  /** POST /torrents/add. 5.2+ answers 409 Conflict when every add failed (duplicates too). */
+  private async postAdd(body: unknown, config: Record<string, unknown>): Promise<{ data: unknown; conflict: boolean }> {
+    try {
+      return { data: (await this.client.post('/torrents/add', body, config)).data, conflict: false };
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 409) return { data: error.response.data, conflict: true };
+      throw error;
+    }
+  }
+
   /**
-   * Add magnet link - hash is extractable from URI (deterministic)
+   * The client's ID for this torrent, or null when it is absent: every candidate ID filtered first
+   * (lookup errors count as "no"), then with `scan` one unfiltered lookup matching `hash` or
+   * `infohash_v1`, which finds a hybrid listed under its v2 ID. A non-hex ID keeps the candidate's.
+   */
+  private async presentId(hashes: TorrentHashes, scan: boolean): Promise<string | null> {
+    const ids = candidateIds(hashes);
+    for (const id of ids) {
+      const hit = await this.getTorrent(id, false).catch(() => null);
+      if (hit) return validTorrentId(hit.hash) ?? id;
+    }
+    const hit = scan ? await findTorrent([], ids, (hashes) => this.strictList(hashes), true) : null;
+    return hit ? validTorrentId(hit.hash) ?? ids[0] : null;
+  }
+
+  /**
+   * A rejected add (qBittorrent rejects duplicates: "Fails." up to 5.1, 409 from 5.2): check once
+   * more. Present now = it was already in the client (taken over); otherwise the rejection stands.
+   */
+  private async recheckRejectedAdd(hashes: TorrentHashes, rejection: string): Promise<AddDownloadResult> {
+    const id = await this.presentId(hashes, true).catch(() => null); // a failed lookup keeps the rejection
+    if (!id) throw new Error(rejection);
+    logger.warn(`qBittorrent rejected the add of ${id} but already has it: recorded as already in the client`);
+    return { id, alreadyInClient: true, infoHash: hashes.v1 };
+  }
+
+  /** A rejected /torrents/add body as log text: strings as is, JSON receipts serialized (capped). */
+  private describeAddResponse(data: unknown): string {
+    if (typeof data === 'string') return data;
+    return (JSON.stringify(data) ?? String(data)).slice(0, 500);
+  }
+
+  /**
+   * Shared by magnet and .torrent adds: the pre-add check, the add, and the ID to record.
+   * The pre-add check ends with the full list: the torrent may be listed under another ID (a hybrid
+   * under its v2 ID; a btih or truncated btmh equal to another torrent's v1), and qBittorrent up to 5.1
+   * can answer "Ok." to that duplicate. If that list can't be read, nothing is added (fail closed).
+   */
+  private async addOnce(
+    hashes: TorrentHashes,
+    kind: string,
+    post: () => Promise<{ data: unknown; conflict: boolean }>
+  ): Promise<AddDownloadResult> {
+    // Already in the client: taken over, never added (or later removed) by RMAB
+    const present = await this.presentId(hashes, true).catch((error: unknown) => {
+      if (axios.isAxiosError(error) && error.response?.status === 403) throw error; // re-login, then retry
+      logger.error(`Nothing added: couldn't read the torrent list to check for an existing copy (${error instanceof Error ? error.message : String(error)})`);
+      throw new TorrentListUnavailableError();
+    });
+    if (present) {
+      logger.info(` Torrent ${present} is already in qBittorrent (not added by RMAB)`);
+      return { id: present, alreadyInClient: true, infoHash: hashes.v1 };
+    }
+
+    logger.info(`[QBittorrent] Uploading ${kind}...`);
+    const { data, conflict } = await post();
+    const accepted = conflict ? null : acceptedAddId(data, hashes);
+    if (!accepted) {
+      const detail = `${this.describeAddResponse(data)}${conflict ? ' (HTTP 409)' : ''}`;
+      return this.recheckRejectedAdd(hashes, `qBittorrent rejected ${kind}: ${detail}`);
+    }
+
+    // "Ok." names no ID: libtorrent 2 lists a hybrid by its v2 form, 1.2 by v1 (also the fallback)
+    const id = data === 'Ok.' && hashes.v2 ? (await this.presentId(hashes, false)) ?? accepted : accepted;
+    logger.info(` Successfully added ${kind}: ${id}`);
+    return { id, alreadyInClient: false, infoHash: hashes.v1 };
+  }
+
+  /**
+   * Add magnet link - hashes are extractable from URI (deterministic)
    */
   protected async addMagnetLink(
     magnetUrl: string,
     category: string,
-    options?: AddTorrentOptions
-  ): Promise<string> {
-    // Extract info_hash from magnet link (deterministic)
-    const infoHash = this.extractHashFromMagnet(magnetUrl);
+    options?: AddTorrentOptions,
+    savePath?: string
+  ): Promise<AddDownloadResult> {
+    // Extract the btih (v1, hex or base32) and btmh (v2) hashes from the magnet link
+    const magnet = decodedMagnet(magnetUrl); // the string parsed is the string sent
+    const hashes = magnetHashes(magnet);
 
-    if (!infoHash) {
+    if (!hashes) {
       throw new Error('Invalid magnet link - could not extract info_hash');
     }
 
-    logger.info(` Extracted info_hash from magnet: ${infoHash}`);
+    logger.info(` Extracted info_hash from magnet: ${hashes.v1 ?? ''}${hashes.v2 ? ` (v2 ${hashes.v2})` : ''}`);
 
-    // Check for duplicates
-    try {
-      const existing = await this.getTorrent(infoHash);
-      logger.info(` Torrent ${infoHash} already exists (duplicate), returning existing hash`);
-      return infoHash;
-    } catch {
-      // Torrent doesn't exist, continue with adding
-    }
-
-    // Upload via 'urls' parameter
-    // Note: savepath is intentionally omitted — the category (managed by ensureCategory)
-    // defines the save path. Omitting per-torrent savepath allows qBittorrent to use
-    // Automatic Torrent Management, respecting the user's "incomplete downloads" temp folder.
-    // sequentialDownload is also omitted — left to qBittorrent's own settings.
+    // Upload via 'urls' parameter. Placement (autoTMM / savepath): see placementFields().
+    // sequentialDownload is omitted — left to qBittorrent's own settings.
     // ratioLimit and seedingTimeLimit are set to -1 (unlimited) so qBittorrent's
     // global seeding rules don't remove the torrent prematurely.
     // RMAB manages torrent lifecycle via the cleanup-seeded-torrents processor.
     const form = new URLSearchParams({
-      urls: magnetUrl,
+      urls: magnet,
       category,
+      ...placementFields(savePath),
       paused: options?.paused ? 'true' : 'false',
       ratioLimit: '-1',
       seedingTimeLimit: '-1',
@@ -353,124 +477,50 @@ export class QBittorrentService implements IDownloadClient {
       form.append('tags', options.tags.join(','));
     }
 
-    logger.info('[QBittorrent] Uploading magnet link...');
-
-    const response = await this.client.post('/torrents/add', form, {
+    return this.addOnce(hashes, 'magnet link', () => this.postAdd(form, {
       headers: {
         ...this.authHeaders(),
         'Content-Type': 'application/x-www-form-urlencoded',
       },
-    });
-
-    if (response.data !== 'Ok.') {
-      throw new Error(`qBittorrent rejected magnet link: ${response.data}`);
-    }
-
-    logger.info(` Successfully added magnet link: ${infoHash}`);
-    return infoHash;
+    }));
   }
 
   /**
-   * Add .torrent file - download, parse, extract hash, upload content (deterministic)
+   * Add .torrent file - download, parse, extract hashes, upload content (deterministic)
    */
   protected async addTorrentFile(
     torrentUrl: string,
     category: string,
-    options?: AddTorrentOptions
-  ): Promise<string> {
-    logger.info(` Downloading .torrent file from: ${torrentUrl}`);
+    options?: AddTorrentOptions,
+    savePath?: string
+  ): Promise<AddDownloadResult> {
+    logger.info(` Downloading .torrent file from: ${urlForLog(torrentUrl)}`);
 
-    // Make initial request with maxRedirects: 0 to intercept redirects
-    // Some Prowlarr indexers return HTTP URLs that redirect to magnet: links
-    let torrentResponse;
-    try {
-      torrentResponse = await axios.get(torrentUrl, {
-        responseType: 'arraybuffer',
-        maxRedirects: 0,
-        validateStatus: (status) => status >= 200 && status < 300, // Only 2xx is success
-        timeout: DOWNLOAD_CLIENT_TIMEOUT,
-        headers: {
-          'User-Agent': RMAB_USER_AGENT,
-          ...options?.sourceHeaders,
-        },
-      });
-
-      logger.info(` Got 2xx response, size=${torrentResponse.data.length} bytes`);
-
-      // Check if response body contains a magnet link
-      if (torrentResponse.data.length > 0) {
-        const responseText = torrentResponse.data.toString();
-        const magnetMatch = responseText.match(/^magnet:\?[^\s]+$/);
-        if (magnetMatch) {
-          logger.info(` Response body is a magnet link`);
-          return await this.addMagnetLink(magnetMatch[0], category, options);
-        }
-      }
-
-      // Got valid torrent data (or will be validated below)
-    } catch (error) {
-      if (!axios.isAxiosError(error) || !error.response) {
-        // Not an axios error or no response - re-throw
-        logger.error('Request failed', { error: error instanceof Error ? error.message : String(error) });
-        throw error;
-      }
-
-      const status = error.response.status;
-
-      // Handle 3xx redirects
-      if (status >= 300 && status < 400) {
-        const location = error.response.headers['location'];
-        logger.info(` Got ${status} redirect to: ${location}`);
-
-        // Check if redirect target is a magnet link
-        if (location && location.startsWith('magnet:')) {
-          logger.info(` Redirect target is magnet link`);
-          return await this.addMagnetLink(location, category, options);
-        }
-
-        // Regular HTTP redirect - follow it manually
-        if (location && (location.startsWith('http://') || location.startsWith('https://'))) {
-          logger.info(` Following HTTP redirect...`);
-          try {
-            torrentResponse = await axios.get(location, {
-              responseType: 'arraybuffer',
-              timeout: DOWNLOAD_CLIENT_TIMEOUT,
-              maxRedirects: 5,
-              headers: {
-                'User-Agent': RMAB_USER_AGENT,
-                ...options?.sourceHeaders,
-              },
-            });
-            logger.info(` After following redirect: size=${torrentResponse.data.length} bytes`);
-          } catch (redirectError) {
-            logger.error('Failed to follow redirect', { error: redirectError instanceof Error ? redirectError.message : String(redirectError) });
-            if (axios.isAxiosError(redirectError) && redirectError.response?.status) {
-              throw new DownloadSourceError(
-                `Grab failed: source returned HTTP ${redirectError.response.status}`,
-                redirectError.response.status,
-                location,
-                redirectError
-              );
-            }
-            throw new Error('Failed to download torrent file after redirect');
-          }
-        } else {
-          throw new Error(`Invalid redirect location: ${location}`);
-        }
-      } else {
-        // Non-redirect error (4xx, 5xx)
-        logger.error(`HTTP error ${status}`, { error: error.message });
-        throw new DownloadSourceError(
-          `Grab failed: source returned HTTP ${status}`,
-          status,
-          torrentUrl,
-          error
-        );
-      }
+    // Shared fetcher: follows every redirect hop (relative or absolute), resolves a
+    // magnet at any hop, and scopes the Prowlarr key to Prowlarr download hops.
+    const source = await fetchDownloadSource(torrentUrl, {
+      sourceAuth: options?.sourceAuth,
+      allowMagnet: true,
+      timeoutMs: DOWNLOAD_CLIENT_TIMEOUT,
+    });
+    if (source.kind === 'magnet') {
+      logger.info(' Download source resolved to a magnet link');
+      return await this.addMagnetLink(source.magnetUrl, category, options, savePath);
     }
+    return this.uploadTorrentData(source.data, category, options, savePath);
+  }
 
-    const torrentBuffer = Buffer.from(torrentResponse.data);
+  /** Shared by fetched and uploaded .torrent files: parse for the hashes, then upload the bytes unchanged */
+  private async uploadTorrentData(
+    torrentBuffer: Buffer,
+    category: string,
+    options?: AddTorrentOptions,
+    savePath?: string
+  ): Promise<AddDownloadResult> {
     logger.info(` Processing torrent file: ${torrentBuffer.length} bytes`);
+
+    // Structure check first: only a well-formed file reaches parse-torrent
+    if (!isWellFormedTorrentFile(torrentBuffer)) throw new Error(INVALID_TORRENT_FILE);
 
     // Parse .torrent file to extract info_hash (deterministic)
     let parsedTorrent: any;
@@ -481,39 +531,28 @@ export class QBittorrentService implements IDownloadClient {
       throw new Error('Invalid .torrent file - failed to parse');
     }
 
-    const infoHash = parsedTorrent.infoHash;
+    // v1 = SHA-1 of the info dict; v2 = its SHA-256 for hybrid (meta version 2) torrents
+    const hashes = torrentFileHashes(parsedTorrent);
 
-    if (!infoHash) {
+    if (!hashes) {
       throw new Error('Failed to extract info_hash from .torrent file');
     }
 
-    logger.info(` Extracted info_hash: ${infoHash}`);
+    logger.info(` Extracted info_hash: ${hashes.v1}${hashes.v2 ? ` (hybrid, v2 ${hashes.v2})` : ''}`);
     logger.info(` Torrent name: ${parsedTorrent.name || 'Unknown'}`);
 
-    // Check for duplicates
-    try {
-      const existing = await this.getTorrent(infoHash);
-      logger.info(` Torrent ${infoHash} already exists (duplicate), returning existing hash`);
-      return infoHash;
-    } catch {
-      // Torrent doesn't exist, continue with adding
-    }
-
-    // Upload .torrent file content via multipart/form-data
-    // Note: savepath is intentionally omitted — the category (managed by ensureCategory)
-    // defines the save path. Omitting per-torrent savepath allows qBittorrent to use
-    // Automatic Torrent Management, respecting the user's "incomplete downloads" temp folder.
-    // sequentialDownload is also omitted — left to qBittorrent's own settings.
+    // Upload .torrent file content via multipart/form-data. Placement: see placementFields().
+    // sequentialDownload is omitted — left to qBittorrent's own settings.
     // ratioLimit and seedingTimeLimit override qBittorrent's global seeding rules —
     // RMAB manages torrent lifecycle via the cleanup-seeded-torrents processor.
     const formData = new FormData();
 
-    const filename = parsedTorrent.name ? `${parsedTorrent.name}.torrent` : 'torrent.torrent';
     formData.append('torrents', torrentBuffer, {
-      filename,
+      filename: `${hashes.v1}.torrent`, // fixed: never a name taken from the file
       contentType: 'application/x-bittorrent',
     });
     formData.append('category', category);
+    for (const [name, value] of Object.entries(placementFields(savePath))) formData.append(name, value);
     formData.append('paused', options?.paused ? 'true' : 'false');
     formData.append('ratioLimit', '-1');
     formData.append('seedingTimeLimit', '-1');
@@ -522,37 +561,35 @@ export class QBittorrentService implements IDownloadClient {
       formData.append('tags', options.tags.join(','));
     }
 
-    logger.info('[QBittorrent] Uploading .torrent file content...');
-
-    const response = await this.client.post('/torrents/add', formData, {
+    return this.addOnce(hashes, '.torrent file', () => this.postAdd(formData, {
       headers: {
         ...this.authHeaders(),
         ...formData.getHeaders(),
       },
       maxBodyLength: Infinity,
       maxContentLength: Infinity,
-    });
-
-    if (response.data !== 'Ok.') {
-      throw new Error(`qBittorrent rejected .torrent file: ${response.data}`);
-    }
-
-    logger.info(` Successfully added torrent: ${infoHash}`);
-    return infoHash;
+    }));
   }
 
   /**
    * Ensure category exists in qBittorrent with correct save path
    * Checks existing categories first, then creates or updates as needed
    * Applies reverse path mapping (local → remote) for remote seedbox scenarios
+   * Returns the client's spelling of the category, or null when it could not, or when the
+   * category is not ReadMeABook's own (the add then sends the save path itself)
    */
-  protected async ensureCategory(category: string): Promise<void> {
+  protected async ensureCategory(category: string): Promise<string | null> {
+    const owned = sameCategory(category, this.defaultCategory) ? this.categoryOwned : ownsCategory(category);
+    if (!owned) {
+      logger.debug(`Category "${category}" already existed in qBittorrent; left as is, the add sets the save path`);
+      return null;
+    }
+
     if (!this.cookie && !this.authOptional) {
       await this.login();
     }
 
-    // Apply reverse path mapping (local → remote) to get the path qBittorrent expects
-    const remoteSavePath = PathMapper.reverseTransform(this.defaultSavePath, this.pathMappingConfig);
+    const remoteSavePath = this.remoteSavePath();
 
     try {
       // First, get all categories to check if it exists and what save path it has
@@ -560,10 +597,12 @@ export class QBittorrentService implements IDownloadClient {
         headers: this.authHeaders(),
       });
 
-      const categories = categoriesResponse.data;
-      const existingCategory = categories[category];
+      // Exact name only: qBittorrent names are case-sensitive and ReadMeABook creates this spelling
+      const categories = qbitCategoryMap(categoriesResponse.data);
+      const key = Object.prototype.hasOwnProperty.call(categories, category) ? category : null;
+      const existingCategory = key ? categories[key] : undefined;
 
-      if (!existingCategory) {
+      if (!key || !existingCategory) {
         // Category doesn't exist - create it
         logger.info(` Creating category "${category}" with save path: ${remoteSavePath}`);
 
@@ -582,17 +621,18 @@ export class QBittorrentService implements IDownloadClient {
         );
 
         logger.info(` Category "${category}" created successfully`);
+        return category;
       } else {
         // Category exists - check if save path needs updating
         const currentSavePath = existingCategory.savePath || existingCategory.save_path;
 
         if (currentSavePath !== remoteSavePath) {
-          logger.info(` Updating category "${category}" save path from "${currentSavePath}" to "${remoteSavePath}"`);
+          logger.info(` Updating category "${key}" save path from "${currentSavePath}" to "${remoteSavePath}"`);
 
           await this.client.post(
             '/torrents/editCategory',
             new URLSearchParams({
-              category,
+              category: key,
               savePath: remoteSavePath,
             }),
             {
@@ -605,12 +645,13 @@ export class QBittorrentService implements IDownloadClient {
 
           logger.info(` Category "${category}" save path updated successfully`);
         } else {
-          logger.info(` Category "${category}" already has correct save path: ${remoteSavePath}`);
+          logger.info(` Category "${key}" already has correct save path: ${remoteSavePath}`);
         }
+        return key;
       }
     } catch (error) {
-      // If we can't ensure the category, log error but don't throw
-      // Torrents can still be added with per-torrent savepath parameter
+      // If we can't ensure the category, log error but don't throw:
+      // addTorrent then sends the save path itself, in Manual mode
       if (axios.isAxiosError(error)) {
         logger.error(` Failed to ensure category "${category}":`, {
           status: error.response?.status,
@@ -621,45 +662,60 @@ export class QBittorrentService implements IDownloadClient {
       } else {
         logger.error('Failed to ensure category', { error: error instanceof Error ? error.message : String(error) });
       }
+      return null;
     }
   }
 
+  /** The download folder as qBittorrent sees it (reverse path mapping, local → remote) */
+  private remoteSavePath(): string {
+    return PathMapper.reverseTransform(this.defaultSavePath, this.pathMappingConfig);
+  }
+
   /**
-   * Get torrent status and progress
+   * Get torrent status and progress. Matches the reported `hash` or `infohash_v1`: a hybrid can be
+   * stored by its v1 hash, and some qBittorrent-compatible clients (e.g. RDTClient) ignore the
+   * hashes filter and return all torrents. With `scan`, an empty answer gets one unfiltered lookup.
    */
-  async getTorrent(hash: string): Promise<TorrentInfo> {
+  async getTorrent(hash: string, scan = true): Promise<TorrentInfo> {
     if (!this.cookie && !this.authOptional) {
       await this.login();
     }
 
-    try {
-      const response = await this.client.get('/torrents/info', {
-        headers: this.authHeaders(),
-        params: { hashes: hash },
-      });
-
-      const torrents = response.data;
-      if (!torrents || torrents.length === 0) {
-        throw new Error(`Torrent ${hash} not found`);
+    // Don't log errors here - the caller handles them (e.g., duplicate checking)
+    const match = await lookupTorrent(hash, this.knownIds, async (hashes) => {
+      try {
+        const torrents = (await this.queryTorrents(hashes))?.data;
+        if (!torrents) return [];
+        if (!Array.isArray(torrents)) throw new Error(`qBittorrent answered the lookup of ${hash} with ${typeof torrents}, not a torrent list`);
+        return torrents as TorrentInfo[];
+      } catch (error) {
+        if (hashes === undefined) return []; // the unfiltered lookup is best effort here
+        throw error;
       }
-
-      // Find the torrent with the exact matching hash.
-      // Some qBittorrent-compatible clients (e.g. RDTClient) ignore the hashes
-      // filter and return all torrents, so we must verify the hash ourselves.
-      const normalizedHash = hash.toLowerCase();
-      const match = torrents.find(
-        (t: TorrentInfo) => t.hash?.toLowerCase() === normalizedHash
-      );
-
-      if (!match) {
-        throw new Error(`Torrent ${hash} not found`);
-      }
-
-      return match;
-    } catch (error) {
-      // Don't log error here - caller handles it (e.g., duplicate checking)
-      throw error;
+    }, scan);
+    if (!match) {
+      throw new Error(`Torrent ${hash} not found`);
     }
+    return match;
+  }
+
+  /** GET /torrents/info by `hashes`, or the whole list (one request shared by concurrent callers) */
+  private queryTorrents(hashes?: string): Promise<AxiosResponse> {
+    const get = () => this.client.get('/torrents/info', { headers: this.authHeaders(), params: hashes === undefined ? {} : { hashes } });
+    return hashes === undefined ? this.fullList.run(get) : get();
+  }
+
+  /** /torrents/info as a list; anything but HTTP 200 and a JSON list throws */
+  private async strictList(hashes?: string): Promise<TorrentInfo[]> {
+    const response = await this.queryTorrents(hashes);
+    return qbittorrentProbeList(response.status, response.data, hashes ?? 'all torrents') as unknown as TorrentInfo[];
+  }
+
+  /** The client's ID for an action: learned by the lookup every caller makes first, else looked up; never a list or `all` */
+  private async actionId(hash: string): Promise<string> {
+    const stored = normalizeTorrentId(hash);
+    if (stored.includes('|') || stored.toLowerCase() === 'all') throw new Error(`Invalid torrent ID: ${hash}`);
+    return this.knownIds.get(stored) ?? validTorrentId((await this.getTorrent(stored).catch(() => null))?.hash) ?? stored;
   }
 
   /**
@@ -699,7 +755,7 @@ export class QBittorrentService implements IDownloadClient {
     try {
       await this.client.post(
         '/torrents/pause',
-        new URLSearchParams({ hashes: hash }),
+        new URLSearchParams({ hashes: await this.actionId(hash) }),
         {
           headers: {
             ...this.authHeaders(),
@@ -726,7 +782,7 @@ export class QBittorrentService implements IDownloadClient {
     try {
       await this.client.post(
         '/torrents/resume',
-        new URLSearchParams({ hashes: hash }),
+        new URLSearchParams({ hashes: await this.actionId(hash) }),
         {
           headers: {
             ...this.authHeaders(),
@@ -754,7 +810,7 @@ export class QBittorrentService implements IDownloadClient {
       await this.client.post(
         '/torrents/delete',
         new URLSearchParams({
-          hashes: hash,
+          hashes: await this.actionId(hash),
           deleteFiles: deleteFiles.toString(),
         }),
         {
@@ -765,6 +821,7 @@ export class QBittorrentService implements IDownloadClient {
         }
       );
 
+      this.knownIds.delete(normalizeTorrentId(hash));
       logger.info(`Deleted torrent: ${hash}`);
     } catch (error) {
       logger.error('Failed to delete torrent', { error: error instanceof Error ? error.message : String(error) });
@@ -783,7 +840,7 @@ export class QBittorrentService implements IDownloadClient {
     try {
       const response = await this.client.get('/torrents/files', {
         headers: this.authHeaders(),
-        params: { hash },
+        params: { hash: await this.actionId(hash) },
       });
 
       return response.data;
@@ -806,10 +863,11 @@ export class QBittorrentService implements IDownloadClient {
         headers: this.authHeaders(),
       });
 
-      return Object.keys(response.data || {});
+      return Object.keys(qbitCategoryMap(response.data));
     } catch (error) {
-      logger.error('Failed to get categories', { error: error instanceof Error ? error.message : String(error) });
-      return [];
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('Failed to get categories', { error: message });
+      throw new Error(`Failed to get qBittorrent categories: ${message}`);
     }
   }
 
@@ -825,7 +883,7 @@ export class QBittorrentService implements IDownloadClient {
       await this.client.post(
         '/torrents/setCategory',
         new URLSearchParams({
-          hashes: hash,
+          hashes: await this.actionId(hash),
           category,
         }),
         {
@@ -1104,13 +1162,18 @@ export class QBittorrentService implements IDownloadClient {
    * Add a download via the unified interface.
    * Delegates to addTorrent with sensible defaults for audiobook downloads.
    */
-  async addDownload(url: string, options?: AddDownloadOptions): Promise<string> {
-    return this.addTorrent(url, {
+  async addDownload(url: string, options?: AddDownloadOptions): Promise<AddDownloadResult> {
+    return this.addTorrent(url, this.torrentOptions(options));
+  }
+
+  /** The unified options as addTorrent's: every add through the interface is tagged `audiobook` */
+  private torrentOptions(options?: AddDownloadOptions): AddTorrentOptions {
+    return {
       category: options?.category,
       paused: options?.paused,
       tags: ['audiobook'],
-      sourceHeaders: options?.sourceHeaders,
-    });
+      sourceAuth: options?.sourceAuth,
+    };
   }
 
   /**
@@ -1124,7 +1187,8 @@ export class QBittorrentService implements IDownloadClient {
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const torrent = await this.getTorrent(id);
+        // One unfiltered lookup per call at most (first attempt); the retries stay filtered
+        const torrent = await this.getTorrent(id, attempt === 0);
         return this.mapTorrentToDownloadInfo(torrent);
       } catch (error) {
         const message = error instanceof Error ? error.message : '';
@@ -1148,6 +1212,26 @@ export class QBittorrentService implements IDownloadClient {
     }
 
     return null;
+  }
+
+  /**
+   * Strict probe for the seeding cleanup: no not-found retries (one lookup by ID, plus one unfiltered
+   * lookup when that answer is empty, for a hybrid stored by its v1 hash); a 403 re-logs in once
+   */
+  async probeDownload(id: string, retried = false): Promise<DownloadProbe> {
+    if (!this.cookie && !this.authOptional) {
+      await this.login();
+    }
+    try {
+      const torrent = await lookupTorrent(id, this.knownIds, (hashes) => this.strictList(hashes), true);
+      return torrent ? { found: true, info: this.mapTorrentToDownloadInfo(torrent) } : { found: false };
+    } catch (error) {
+      if (!retried && !this.authOptional && axios.isAxiosError(error) && error.response?.status === 403) {
+        await this.login();
+        return this.probeDownload(id, true);
+      }
+      throw error;
+    }
   }
 
   /** Pause a download via the unified interface */
@@ -1202,6 +1286,10 @@ export class QBittorrentService implements IDownloadClient {
       completedAt: torrent.completion_on > 0 ? new Date(torrent.completion_on * 1000) : undefined,
       seedingTime: torrent.seeding_time,
       ratio: torrent.ratio,
+      addedAt: torrent.added_on > 0 ? new Date(torrent.added_on * 1000) : undefined,
+      // The Web API gives no error text; missingFiles (data gone from disk) is not the release's fault (#332)
+      errorMessage: torrent.state === 'missingFiles' ? 'qBittorrent reports the files are missing (missingFiles)'
+        : torrent.state === 'error' ? 'qBittorrent reported an error' : undefined,
     };
   }
 
@@ -1295,19 +1383,6 @@ export class QBittorrentService implements IDownloadClient {
     };
 
     return stateMap[state] || 'unknown';
-  }
-
-  /**
-   * Extract info_hash from magnet link
-   */
-  protected extractHashFromMagnet(magnetUrl: string): string | null {
-    // Extract hash from magnet:?xt=urn:btih:HASH
-    const match = magnetUrl.match(/xt=urn:btih:([a-fA-F0-9]{40}|[a-zA-Z0-9]{32})/i);
-    if (match) {
-      return match[1].toLowerCase();
-    }
-
-    return null;
   }
 }
 

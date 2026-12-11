@@ -31,7 +31,7 @@ export function isPathWithinRoot(targetPath: string, rootPath: string): boolean 
  * to files placed in ReadMeABook's managed media root; BookOrbit's ingest root
  * is intentionally outside that library.
  */
-export async function scanLibraryAfterImport(targetPath: string, logger: RMABLogger): Promise<void> {
+export async function scanLibraryAfterImport(targetPath: string, logger: RMABLogger, kind: 'audiobook' | 'ebook' = 'audiobook'): Promise<void> {
   const configService = getConfigService();
   const backendMode = await configService.getBackendMode();
   const configKey = backendMode === 'audiobookshelf'
@@ -46,7 +46,8 @@ export async function scanLibraryAfterImport(targetPath: string, logger: RMABLog
 
   try {
     const libraryId = backendMode === 'audiobookshelf'
-      ? await configService.get('audiobookshelf.library_id')
+      ? (kind === 'ebook' ? await configService.get('audiobookshelf.ebook_library_id') : null)
+        || await configService.get('audiobookshelf.library_id')
       : await configService.get('plex_audiobook_library_id');
 
     if (!libraryId) {

@@ -37,10 +37,14 @@
 **POST /api/setup/test-download-client**
 - Tests qBittorrent/Transmission, returns client version
 
+**POST /api/setup/test-abs** (also used by Settings > Library)
+- Body `{serverUrl, apiToken}` (masked/empty token reuses the saved one for the saved URL) → `{success, libraries}`
+- Fetch errors → 500 `{error}` from `describeFetchError` (`src/lib/utils/fetch-error.ts`): "Could not reach Audiobookshelf at host:port: reason (CODE)"
+
 **POST /api/setup/complete**
 - Saves all config to database
 - Creates admin user account
-- Enables auto jobs (Plex scan, Audible refresh)
+- Enables auto jobs (Plex scan, Audible refresh), then registers their repeating schedules at once via `getSchedulerService().enableJob(id)` (the admin jobs page path; same repeat key, so a repeat or the next app start adds no copy). A scheduling failure only warns (`Could not schedule job "<name>"; a restart schedules it`); setup still succeeds (#583)
 - Marks setup as complete
 - Returns JWT tokens for auto-login
 
@@ -103,10 +107,14 @@ interface SetupState {
   - Normal redirect for subsequent logins
 - `setup/initializing/page.tsx`:
   - Reads auth data from URL hash
-  - Polls job status every 2s
+  - Polls job status every 2s (10 min limit per job)
   - Shows real-time progress
   - Auto-enables "Go to Homepage" when complete
 - `system.initial_jobs_run` config flag prevents duplicate runs
+- Job polling (FinalizeStep + initializing page): `useJobPoller()` (`src/app/setup/lib/job-poller.ts`)
+  - One status request at a time every 2s; each request is abandoned after min(time left, 30s) and retried, so a hung request cannot outlast the job's time limit
+  - `runJobs` takes one poller (`session()`) for the whole run and sends every request through `session.fetch` (aborted on unmount); it checks `throwIfCancelled()` at the top of each job and before reporting an error
+  - On unmount: timers cleared, in-flight requests aborted, waiting callers get `PollCancelledError` and stop with no further requests (no next trigger POST) or state updates
 
 ## Fixed Issues ✅
 
@@ -127,6 +135,11 @@ interface SetupState {
 - Feature: Added UI for selecting indexers with priorities (1-25)
 - Auto-selects all with default priority 10
 - Saves to database as JSON
+
+**4b. Newznab server on the Prowlarr step (#635)**
+- One hint under the URL helper text (`NEWZNAB_HINT`); labels stay Prowlarr
+- Fetch Indexers: `serverType: 'newznab'` shows "Newznab server detected (Usenet only)" and lists its one indexer (id 1); each added entry keeps the type it came from (`serverType`, dropped by `toSavedIndexerConfig` on `setup/complete`), so a fetch of the other type removes it in both directions, also after Next and Back (amber type-changed note); a Newznab fetch also drops entries that are not its indexer (id + name), with the plain note "Indexers from the previous server were removed; add indexers again from the list above." The detected line and notes show only for the URL and key the fetch used; a note goes once indexers are added again
+- `setup/complete` detects and stores the type server-side (no client field); no answer → 502 `{success:false, error}` ("The indexer server did not answer. Check that it is running, then try again."), shown on the Review step, which stays open for a retry (`page.tsx` reads `error`, then `message`)
 
 **5. Initial Job Execution**
 - Feature: Added FinalizeStep (step 9)
@@ -160,6 +173,12 @@ interface SetupState {
   - Updated `triggerJobNow()` to store Bull job ID in database
   - Migration: `20251221072639_add_last_run_job_id_to_scheduled_jobs`
 - Initializing page now successfully finds and polls running jobs
+
+**8. Audiobookshelf test said only "fetch failed" (#221)**
+- Cause: route returned Node fetch's `error.message`; the reason (DNS, refused, timeout, TLS) is on `error.cause` and was never logged
+- Fix: `describeFetchError` / `fetchErrorDetails` (`src/lib/utils/fetch-error.ts`) in `setup/test-abs` and `admin/settings/audiobookshelf/libraries`: reason names cause code + host:port (never path, query, headers or token); cause chain logged, scrubbed. Header-validation errors (token with a line break) are never echoed, since they quote the token
+- URL ending in `/api` → 404 plus "Remove it and use <base>"; non-JSON answer → 400 "Invalid response..."
+- Fetch-blocked ports (e.g. 1) → blocked-port reason instead of undici's bare "bad port"
 
 ## Related Files
 

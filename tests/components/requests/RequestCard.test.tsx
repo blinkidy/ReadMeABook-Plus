@@ -68,7 +68,7 @@ describe('RequestCard', () => {
     vi.unstubAllGlobals();
   });
 
-  it('shows progress and active indicator for downloads', async () => {
+  it('shows progress for downloads, with no separate Active note beside the bar', async () => {
     const { RequestCard } = await import('@/components/requests/RequestCard');
 
     render(
@@ -82,8 +82,9 @@ describe('RequestCard', () => {
     );
 
     expect(screen.getByText('Downloading')).toBeInTheDocument();
-    expect(screen.getByText('Active')).toBeInTheDocument();
+    expect(screen.queryByText('Active')).toBeNull();
     expect(screen.getByText('45%')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '45');
   });
 
   it('toggles the error message for failed requests', async () => {
@@ -118,6 +119,38 @@ describe('RequestCard', () => {
     });
   });
 
+  it('the cancel confirmation promises only what a cancel does to the download', async () => {
+    const { RequestCard } = await import('@/components/requests/RequestCard');
+
+    render(<RequestCard request={{ ...baseRequest, status: 'downloading' }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(await screen.findByText("RMAB stops this request's download and removes what it downloaded so far, unless another request still uses it. A download that already finished may stay in the download client to seed.")).toBeInTheDocument();
+    expect(screen.queryByText(/Cancelling will stop the download/)).toBeNull();
+  });
+
+  it.each(['pending', 'searching', 'awaiting_search', 'awaiting_release'])(
+    'a %s request has no download yet: the confirmation is the short line', async (status) => {
+      const { RequestCard } = await import('@/components/requests/RequestCard');
+
+      render(<RequestCard request={{ ...baseRequest, status }} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+      expect(await screen.findByText('RMAB stops looking for this book.')).toBeInTheDocument();
+      expect(screen.queryByText(/this request's download/)).toBeNull();
+    }
+  );
+
+  it('a downloading ebook is not promised that its file is removed', async () => {
+    const { RequestCard } = await import('@/components/requests/RequestCard');
+
+    render(<RequestCard request={{ ...baseRequest, status: 'downloading', type: 'ebook' as const }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(await screen.findByText("RMAB stops this request's download. What it already downloaded may stay in the download client or the downloads folder.")).toBeInTheDocument();
+    expect(screen.queryByText(/removes what it downloaded/)).toBeNull();
+  });
+
   it('does not show manual search or interactive search buttons', async () => {
     const { RequestCard } = await import('@/components/requests/RequestCard');
 
@@ -127,20 +160,66 @@ describe('RequestCard', () => {
     expect(screen.queryByRole('button', { name: 'Interactive Search' })).toBeNull();
   });
 
-  it('shows setup indicator when progress is zero', async () => {
+  it.each(['searching', 'downloading'])('shows the setup indicator when a %s request is at zero', async (status) => {
     const { RequestCard } = await import('@/components/requests/RequestCard');
 
-    render(
-      <RequestCard
-        request={{
-          ...baseRequest,
-          status: 'processing',
-          progress: 0,
-        }}
-      />
-    );
+    render(<RequestCard request={{ ...baseRequest, status, progress: 0 }} />);
 
     expect(screen.getByText('Setting up...')).toBeInTheDocument();
+    expect(screen.queryByRole('progressbar')).toBeNull();
+  });
+
+  describe('processing says what it is doing (#216)', () => {
+    it('organizing files: the label, no bar and no percent', async () => {
+      const { RequestCard } = await import('@/components/requests/RequestCard');
+
+      render(<RequestCard request={{ ...baseRequest, status: 'processing', progress: 100 }} />);
+
+      expect(screen.getByText('Processing')).toBeInTheDocument();
+      expect(screen.getByText('Organizing files')).toBeInTheDocument();
+      expect(screen.queryByRole('progressbar')).toBeNull();
+      expect(screen.queryByText('100%')).toBeNull();
+      expect(screen.queryByText('Active')).toBeNull();
+    });
+
+    it('merging chapters: the label, the percent and a bar of that width', async () => {
+      const { RequestCard } = await import('@/components/requests/RequestCard');
+
+      render(<RequestCard request={{ ...baseRequest, status: 'processing', progress: 42 }} />);
+
+      expect(screen.getByText('Merging chapters')).toBeInTheDocument();
+      expect(screen.getByText('42%')).toBeInTheDocument();
+      const bar = screen.getByRole('progressbar', { name: 'Progress' });
+      expect(bar).toHaveAttribute('aria-valuenow', '42');
+      expect((bar.firstElementChild as HTMLElement).style.width).toBe('42%');
+      expect(screen.queryByText('Active')).toBeNull();
+    });
+
+    it('merging at 0%: the bar at zero, never "Setting up..."', async () => {
+      const { RequestCard } = await import('@/components/requests/RequestCard');
+
+      render(<RequestCard request={{ ...baseRequest, status: 'processing', progress: 0 }} />);
+
+      expect(screen.getByText('Merging chapters')).toBeInTheDocument();
+      expect(screen.getByText('0%')).toBeInTheDocument();
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '0');
+      expect(screen.queryByText('Setting up...')).toBeNull();
+    });
+
+    it.each([
+      ['downloaded', 'audiobook'],
+      ['downloaded', 'ebook'],
+      ['awaiting_import', 'audiobook'],
+    ] as const)('%s (%s) stays as it was: no phase label, no bar', async (status, type) => {
+      const { RequestCard } = await import('@/components/requests/RequestCard');
+
+      render(<RequestCard request={{ ...baseRequest, status, type, progress: 42 }} />);
+
+      expect(screen.queryByText('Organizing files')).toBeNull();
+      expect(screen.queryByText('Merging chapters')).toBeNull();
+      expect(screen.queryByText(/library scan/i)).toBeNull();
+      expect(screen.queryByRole('progressbar')).toBeNull();
+    });
   });
 
   it('hides action buttons when showActions is false', async () => {
@@ -247,5 +326,50 @@ describe('RequestCard', () => {
     expect(props.isOpen).toBe(true);
     expect(props.asin).toBe('ASIN123');
     expect(props.hideRequestActions).toBeUndefined();
+  });
+
+  // #281: without the request id, a pick from My Requests tried to create a second request
+  it.each(['audiobook', 'ebook'] as const)(
+    'passes its %s request to AudiobookDetailsModal so Interactive Search picks for it',
+    async (type) => {
+      const { RequestCard } = await import('@/components/requests/RequestCard');
+
+      render(
+        <RequestCard
+          request={{
+            ...baseRequest,
+            type,
+            status: 'failed',
+            userId: 'user-1',
+            audiobook: { ...baseRequest.audiobook, audibleAsin: 'ASIN123', coverArtUrl: '/cover.jpg' },
+          }}
+        />
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: baseRequest.audiobook.title }));
+
+      const props = detailsModalSpy.mock.calls.at(-1)?.[0];
+      expect(props.requestId).toBe('req-1');
+      expect(props.requestedByUserId).toBe('user-1');
+      expect(props.requestType).toBe(type);
+      expect(props.requestStatus).toBe('failed');
+    }
+  );
+
+  // #542: after a pick from the details modal advances the request, My Requests reloads it
+  it('a request advanced from the details modal reloads the list', async () => {
+    const { RequestCard } = await import('@/components/requests/RequestCard');
+    const onChanged = vi.fn();
+
+    render(
+      <RequestCard
+        request={{ ...baseRequest, status: 'failed', userId: 'user-1', audiobook: { ...baseRequest.audiobook, audibleAsin: 'ASIN123' } }}
+        onChanged={onChanged}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: baseRequest.audiobook.title }));
+    detailsModalSpy.mock.calls.at(-1)?.[0].onRequestSuccess?.();
+
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 });

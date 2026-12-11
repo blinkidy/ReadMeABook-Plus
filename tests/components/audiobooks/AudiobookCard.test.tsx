@@ -8,6 +8,7 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { textNodesEqualTo } from '../../helpers/stray-text';
 
 const createRequestMock = vi.hoisted(() => vi.fn());
 const authState = {
@@ -79,7 +80,7 @@ describe('AudiobookCard', () => {
 
     render(<AudiobookCard audiobook={{ ...baseAudiobook, isAvailable: true }} />);
 
-    expect(screen.queryByText('In Your Library')).not.toBeInTheDocument();
+    expect(screen.getByText('In Your Library')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'View details for Test Book by Author' })).toBeInTheDocument();
   });
 
@@ -95,17 +96,33 @@ describe('AudiobookCard', () => {
     expect(screen.getByTestId('details-modal')).toHaveAttribute('data-open', 'true');
   });
 
-  it('shows processing state for downloaded requests', async () => {
+  it('shows the processing label and pulsing status dot for downloading requests', async () => {
     const { AudiobookCard } = await import('@/components/audiobooks/AudiobookCard');
 
-    render(
+    const { container } = render(
       <AudiobookCard
-        audiobook={{ ...baseAudiobook, isRequested: true, requestStatus: 'downloaded' }}
+        audiobook={{ ...baseAudiobook, isRequested: true, requestStatus: 'downloading' }}
       />
     );
 
-    expect(screen.queryByText('Processing')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'View details for Test Book by Author' })).toBeInTheDocument();
+    // Processing status is shown as a div overlay, not a button
+    expect(screen.getByText('Processing')).toBeInTheDocument();
+    expect(container.querySelector('.animate-pulse')).not.toBeNull();
+  });
+
+  it('labels a downloaded request "Downloaded" like My Requests, not Processing (#298)', async () => {
+    const { AudiobookCard } = await import('@/components/audiobooks/AudiobookCard');
+
+    const { container } = render(
+      <AudiobookCard
+        audiobook={{ ...baseAudiobook, isRequested: true, isAvailable: false, requestStatus: 'downloaded' }}
+      />
+    );
+
+    expect(screen.getByText('Downloaded')).toBeInTheDocument();
+    expect(screen.queryByText('Processing')).toBeNull();
+    expect(container.querySelector('.animate-spin')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Request' })).toBeNull();
   });
 
   it('shows pending status for awaiting_approval requests', async () => {
@@ -122,7 +139,7 @@ describe('AudiobookCard', () => {
       />
     );
 
-    expect(screen.queryByText('Requested')).not.toBeInTheDocument();
+    expect(screen.getByText('Requested')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'View details for Test Book by Author' })).toBeInTheDocument();
   });
 
@@ -175,5 +192,24 @@ describe('AudiobookCard', () => {
 
     expect(screen.queryByTitle('You own this as an audiobook')).not.toBeInTheDocument();
     expect(screen.queryByTitle('You own this as an ebook')).not.toBeInTheDocument();
+  });
+
+  it('renders no rating badge and no stray "0" when the rating is 0', async () => {
+    const { AudiobookCard } = await import('@/components/audiobooks/AudiobookCard');
+
+    const { container } = render(<AudiobookCard audiobook={{ ...baseAudiobook, rating: 0 }} />);
+
+    expect(container.querySelector('svg.text-amber-400')).toBeNull();
+    expect(textNodesEqualTo(container, '0')).toHaveLength(0);
+    expect(screen.queryByText('0.0')).toBeNull();
+  });
+
+  it('renders the rating badge for a positive rating', async () => {
+    const { AudiobookCard } = await import('@/components/audiobooks/AudiobookCard');
+
+    const { container } = render(<AudiobookCard audiobook={{ ...baseAudiobook, rating: 4.5 }} />);
+
+    expect(container.querySelector('svg.text-amber-400')).not.toBeNull();
+    expect(screen.getByText('4.5')).toBeInTheDocument();
   });
 });

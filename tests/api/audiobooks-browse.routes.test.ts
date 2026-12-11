@@ -18,6 +18,8 @@ const configGetMock = vi.hoisted(() => vi.fn());
 const hardcoverSearchMock = vi.hoisted(() => vi.fn());
 const hardcoverCommunityMock = vi.hoisted(() => vi.fn());
 
+// The #599 heal and the series position fallback are covered in their own suites
+vi.mock('@/lib/services/works-heal', () => ({ detachVetoedAsins: async (rows: unknown[]) => rows }));
 vi.mock('@/lib/db', () => ({
   prisma: prismaMock,
 }));
@@ -38,8 +40,7 @@ vi.mock('@/lib/utils/ignored-audiobooks', () => ({
 }));
 
 vi.mock('@/lib/middleware/auth', () => ({
-  getCurrentUser: currentUserMock,
-  getCurrentUserAsync: currentUserMock,
+  getOptionalAuthUser: currentUserMock,
 }));
 
 vi.mock('@/lib/services/config.service', () => ({
@@ -55,9 +56,7 @@ describe('Audiobooks browse routes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     enrichMock.mockResolvedValue([]);
-    currentUserMock.mockReturnValue(null);
-    configGetMock.mockResolvedValue(null);
-    hardcoverCommunityMock.mockResolvedValue({ reviews: [] });
+    currentUserMock.mockResolvedValue(null);
   });
 
   it('searches Audible and enriches results', async () => {
@@ -68,7 +67,7 @@ describe('Audiobooks browse routes', () => {
       page: 1,
       hasMore: false,
     });
-    currentUserMock.mockReturnValue({ sub: 'user-1' });
+    currentUserMock.mockResolvedValue({ id: 'user-1', sub: 'user-1' });
     enrichMock.mockResolvedValue([{ asin: 'ASIN', available: false }]);
 
     const { GET } = await import('@/app/api/audiobooks/search/route');
@@ -76,7 +75,7 @@ describe('Audiobooks browse routes', () => {
     const payload = await response.json();
 
     expect(payload.success).toBe(true);
-    expect(enrichMock).toHaveBeenCalledWith([{ asin: 'ASIN', title: 'Title', author: 'Author' }], 'user-1');
+    expect(enrichMock).toHaveBeenCalledWith([{ asin: 'ASIN', title: 'Title', author: 'Author' }], 'user-1', new Map());
   });
 
   it('returns 400 for invalid popular pagination', async () => {
@@ -168,7 +167,7 @@ describe('Audiobooks browse routes', () => {
         lastSyncedAt: new Date('2024-01-02'),
       },
     ]);
-    currentUserMock.mockReturnValue({ sub: 'user-1' });
+    currentUserMock.mockResolvedValue({ id: 'user-1', sub: 'user-1' });
     enrichMock.mockResolvedValueOnce([{ asin: 'ASIN', available: true }]);
 
     const { GET } = await import('@/app/api/audiobooks/new-releases/route');

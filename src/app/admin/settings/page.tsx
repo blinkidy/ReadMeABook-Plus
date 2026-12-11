@@ -8,11 +8,10 @@
 
 'use client';
 
-import { useState, useEffect } from 'react';
+import { Suspense, useState, useEffect } from 'react';
 import { Button } from '@/components/ui/Button';
 import Link from 'next/link';
 import { fetchWithAuth } from '@/lib/utils/api';
-import { IndexerFlagConfig } from '@/lib/utils/ranking-algorithm';
 
 // Tab Components
 import { LibraryTab } from './tabs/LibraryTab/LibraryTab';
@@ -24,19 +23,45 @@ import { EbookTab } from './tabs/EbookTab/EbookTab';
 import { BookDateTab } from './tabs/BookDateTab/BookDateTab';
 import { NotificationsTab } from './tabs/NotificationsTab';
 import { ApiTab } from './tabs/ApiTab/ApiTab';
+import { DiscordTab } from './tabs/DiscordTab/DiscordTab';
 
 // Types and Helpers
-import type { Settings, SettingsTab, IndexerConfig, SavedIndexerConfig, Message } from './lib/types';
-import { parseArrayToCommaSeparated, saveTabSettings, validateAuthSettings, getTabValidation, getTabs } from './lib/helpers';
+import type { Settings, Message } from './lib/types';
+import { isIndexerLoadFailureMessage, SAVED_RELOAD_FAILED_TEXT, useConfiguredIndexers } from './lib/useConfiguredIndexers';
+import { useSettingsTabUrlState } from './hooks/useSettingsTabUrlState';
 
-export default function AdminSettings() {
+import { parseArrayToCommaSeparated, saveTabSettings, validateAuthSettings, getTabValidation, getTabs, pathsPlacementConflict, withSavedServerType, savedSnapshotOf } from './lib/helpers';
+import { SERVER_TYPE_CHANGED_TEXT } from './tabs/IndexersTab/useIndexersSettings';
+
+// Saved while the indexer list was not loaded: nothing the admin could edit was lost (editing is locked)
+const INDEXERS_NOT_LOADED_MESSAGE =
+  'Settings saved. Your saved indexers could not be loaded from Prowlarr, so they were left as they are. ' +
+  'Click "Test Connection" on this tab once Prowlarr is reachable to edit them.';
+const INDEXERS_STILL_LOADING_MESSAGE = 'Settings saved. The indexer list was still loading, so the saved indexers were left as they are.';
+
+const loadingScreen = (
+  <div className="min-h-screen bg-gray-50 dark:bg-gray-900 flex items-center justify-center">
+    <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+  </div>
+);
+
+function AdminSettingsContent() {
   // Core state
   const [settings, setSettings] = useState<Settings | null>(null);
   const [originalSettings, setOriginalSettings] = useState<Settings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<Message | null>(null);
-  const [activeTab, setActiveTab] = useState<SettingsTab>('library');
+  // Save confirmations (autoClear) clear themselves after 3 s. One timer, keyed on the message, so a
+  // newer message or leaving the page cancels it (tabs only report messages, they keep no timers)
+  useEffect(() => {
+    if (!message?.autoClear) return;
+    const timer = setTimeout(() => setMessage(null), 3000);
+    return () => clearTimeout(timer);
+  }, [message]);
+  // Dynamic tabs (empty while loading); the active one comes from `?tab=`, limited to these
+  const tabs = settings ? getTabs(settings.backendMode) : [];
+  const { activeTab, selectTab } = useSettingsTabUrlState(tabs.map((tab) => tab.id));
 
   // Validation state (tracks if each tab's settings are valid)
   const [validated, setValidated] = useState({
@@ -50,10 +75,20 @@ export default function AdminSettings() {
   });
 
   // Indexer-specific state (used by IndexersTab)
-  const [configuredIndexers, setConfiguredIndexers] = useState<SavedIndexerConfig[]>([]);
-  const [originalConfiguredIndexers, setOriginalConfiguredIndexers] = useState<SavedIndexerConfig[]>([]);
-  const [flagConfigs, setFlagConfigs] = useState<IndexerFlagConfig[]>([]);
-  const [originalFlagConfigs, setOriginalFlagConfigs] = useState<IndexerFlagConfig[]>([]);
+  const {
+    configuredIndexers,
+    setConfiguredIndexers,
+    flagConfigs,
+    setFlagConfigs,
+    indexersLoaded,
+    flagsLoaded,
+    loadAttempted,
+    hasIndexerChanges,
+    savePlan,
+    fetchIndexers,
+    clearIndexers,
+    markSaved,
+  } = useConfiguredIndexers(setMessage, !!settings?.prowlarr.redetect);
 
   // Initial data fetch
   useEffect(() => {
@@ -86,58 +121,6 @@ export default function AdminSettings() {
   };
 
   /**
-   * Fetches indexers from Prowlarr (used by IndexersTab)
-   */
-  const fetchIndexers = async (force = false) => {
-    try {
-      const response = await fetchWithAuth('/api/admin/settings/prowlarr/indexers');
-      if (response.ok) {
-        const data = await response.json();
-        const flags = data.flagConfigs || [];
-        setFlagConfigs(flags);
-        setOriginalFlagConfigs(JSON.parse(JSON.stringify(flags)));
-
-        // Extract configured indexers (enabled ones)
-        const configured = (data.indexers || [])
-          .filter((idx: IndexerConfig) => idx.enabled)
-          .map((idx: IndexerConfig) => {
-            const config: any = {
-              id: idx.id,
-              name: idx.name,
-              protocol: idx.protocol,
-              priority: idx.priority,
-              rssEnabled: idx.rssEnabled,
-              audiobookCategories: idx.audiobookCategories || [3030],
-              ebookCategories: idx.ebookCategories || [7020],
-            };
-
-            // Add protocol-specific fields
-            const isTorrent = idx.protocol?.toLowerCase() === 'torrent';
-            if (isTorrent) {
-              config.seedingTimeMinutes = idx.seedingTimeMinutes ?? 0;
-            } else {
-              config.removeAfterProcessing = idx.removeAfterProcessing ?? true;
-            }
-
-            return config;
-          });
-        setConfiguredIndexers(configured);
-        setOriginalConfiguredIndexers(JSON.parse(JSON.stringify(configured)));
-      } else {
-        console.error('Failed to fetch indexers:', response.status);
-        if (force) {
-          setMessage({ type: 'error', text: 'Failed to load indexers. Check your Prowlarr settings.' });
-        }
-      }
-    } catch (error) {
-      console.error('Failed to fetch indexers:', error);
-      if (force) {
-        setMessage({ type: 'error', text: 'Failed to load Prowlarr indexers. Check your Prowlarr URL and API key.' });
-      }
-    }
-  };
-
-  /**
    * Saves settings for the currently active tab
    */
   const saveSettings = async () => {
@@ -156,17 +139,38 @@ export default function AdminSettings() {
     setMessage(null);
 
     try {
-      await saveTabSettings(activeTab, settings, configuredIndexers, flagConfigs);
-      setMessage({ type: 'success', text: 'Settings saved successfully!' });
-      setOriginalSettings(JSON.parse(JSON.stringify(settings)));
-
-      // Also update original indexers and flag configs when saving prowlarr tab
-      if (activeTab === 'prowlarr') {
-        setOriginalConfiguredIndexers(JSON.parse(JSON.stringify(configuredIndexers)));
-        setOriginalFlagConfigs(JSON.parse(JSON.stringify(flagConfigs)));
+      const { indexerServer } = await saveTabSettings(activeTab, settings, configuredIndexers, flagConfigs, { indexerPlan: savePlan });
+      const connectionChanged =
+        settings.prowlarr.url !== originalSettings?.prowlarr.url ||
+        settings.prowlarr.apiKey !== originalSettings?.prowlarr.apiKey;
+      // Only the fields the save owns change on screen: an edit made while it ran is kept, and so is
+      // a re-check that a test which ended meanwhile asked for (the save did not send it)
+      const sentRedetect = settings.prowlarr.redetect === true;
+      if (indexerServer) setSettings((current) => current && withSavedServerType(current, indexerServer, sentRedetect));
+      setOriginalSettings(savedSnapshotOf(indexerServer ? withSavedServerType(settings, indexerServer) : settings));
+      if (activeTab === 'prowlarr' && savePlan.saveIndexers) markSaved();
+      if (indexerServer && !indexerServer.serverTypeConfirmed) {
+        setMessage({ type: 'error', text: indexerServer.message });
+        return;
+      }
+      // The server cleared the saved list (it found another type) while this save sent none: show that
+      // If the reload fails, show one message that says the save worked and the reload did not
+      if (indexerServer?.indexersCleared && !savePlan.saveIndexers) {
+        setMessage((await fetchIndexers()) ? { type: 'success', text: `Settings saved. ${SERVER_TYPE_CHANGED_TEXT}` } : { type: 'error', text: SAVED_RELOAD_FAILED_TEXT });
+        return;
       }
 
-      setTimeout(() => setMessage(null), 3000);
+      if (activeTab === 'prowlarr' && !indexersLoaded) {
+        // Connection and options saved; the saved indexers were left as they are.
+        // A new connection may reach Prowlarr now: try loading the list from it.
+        if (connectionChanged && (await fetchIndexers())) {
+          setMessage({ type: 'success', text: 'Settings saved. Indexers loaded from Prowlarr.', autoClear: true });
+          return;
+        }
+        setMessage({ type: 'success', text: loadAttempted ? INDEXERS_NOT_LOADED_MESSAGE : INDEXERS_STILL_LOADING_MESSAGE });
+        return;
+      }
+      setMessage({ type: 'success', text: 'Settings saved successfully!', autoClear: true });
     } catch (error) {
       setMessage({
         type: 'error',
@@ -179,29 +183,20 @@ export default function AdminSettings() {
 
   // Loading state
   if (loading || !settings) {
-    return (
-      <div className="min-h-screen bg-gray-50 dark:bg-gray-900 flex items-center justify-center">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
-      </div>
-    );
+    return loadingScreen;
   }
 
-  // Dynamic tabs, validation, and change detection
-  const tabs = getTabs(settings.backendMode);
+  // Validation and change detection
   const currentTabValidation = getTabValidation(activeTab, settings, originalSettings, validated);
 
   // Check for unsaved changes in settings and indexer-specific state
   const hasUnsavedChanges = (() => {
-    const settingsChanged = JSON.stringify(settings) !== JSON.stringify(originalSettings);
-
     // For prowlarr tab, also check indexers and flag configs
     if (activeTab === 'prowlarr') {
-      const indexersChanged = JSON.stringify(configuredIndexers) !== JSON.stringify(originalConfiguredIndexers);
-      const flagConfigsChanged = JSON.stringify(flagConfigs) !== JSON.stringify(originalFlagConfigs);
-      return settingsChanged || indexersChanged || flagConfigsChanged;
+      return JSON.stringify(settings) !== JSON.stringify(originalSettings) || hasIndexerChanges;
     }
-
-    return settingsChanged;
+    // A pending server re-check (`redetect`, never stored) is an Indexers change only
+    return JSON.stringify(savedSnapshotOf(settings)) !== JSON.stringify(originalSettings && savedSnapshotOf(originalSettings));
   })();
 
   return (
@@ -234,7 +229,7 @@ export default function AdminSettings() {
             {tabs.map((tab) => (
               <button
                 key={tab.id}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => selectTab(tab.id)}
                 className={`
                   whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm flex items-center gap-2
                   ${
@@ -299,11 +294,19 @@ export default function AdminSettings() {
               originalSettings={originalSettings}
               indexers={configuredIndexers}
               flagConfigs={flagConfigs}
-              onChange={setSettings}
+              onChange={(next) => setSettings((current) => (typeof next === 'function' ? current && next(current) : next))}
               onIndexersChange={setConfiguredIndexers}
+              onClearIndexers={clearIndexers}
+              indexersLoaded={indexersLoaded}
+              flagsLoaded={flagsLoaded}
               onFlagConfigsChange={setFlagConfigs}
-              onValidationChange={(isValid) => setValidated({ ...validated, prowlarr: isValid })}
-              onRefreshIndexers={() => fetchIndexers(true)}
+              onValidationChange={(isValid) => {
+                setValidated((current) => ({ ...current, prowlarr: isValid }));
+                // A successful connection test supersedes an earlier "failed to load" banner
+                if (isValid) setMessage((current) => (isIndexerLoadFailureMessage(current) ? null : current));
+              }}
+              onRefreshIndexers={async () => { await fetchIndexers(true); }}
+              saving={saving}
             />
           )}
 
@@ -320,6 +323,7 @@ export default function AdminSettings() {
           {activeTab === 'paths' && (
             <PathsTab
               paths={settings.paths}
+              backendMode={settings.backendMode}
               onChange={(paths) => setSettings({ ...settings, paths })}
               onValidationChange={(isValid) => setValidated({ ...validated, paths: isValid })}
             />
@@ -330,9 +334,10 @@ export default function AdminSettings() {
             <EbookTab
               ebook={settings.ebook}
               onChange={(ebook) => setSettings({ ...settings, ebook })}
-              onSuccess={(msg) => setMessage({ type: 'success', text: msg })}
+              // The e-book tab only reports its save confirmation
+              onSuccess={(msg) => setMessage({ type: 'success', text: msg, autoClear: true })}
               onError={(msg) => setMessage({ type: 'error', text: msg })}
-              markAsSaved={() => setOriginalSettings(JSON.parse(JSON.stringify(settings)))}
+              markAsSaved={() => setOriginalSettings(savedSnapshotOf(settings))}
             />
           )}
 
@@ -347,11 +352,19 @@ export default function AdminSettings() {
           {/* Notifications Tab */}
           {activeTab === 'notifications' && <NotificationsTab />}
 
+          {/* Discord Tab (saves itself) */}
+          {activeTab === 'discord' && (
+            <DiscordTab
+              onSuccess={(msg) => setMessage({ type: 'success', text: msg, autoClear: true })}
+              onError={(msg) => setMessage({ type: 'error', text: msg })}
+            />
+          )}
+
           {/* API Tab */}
           {activeTab === 'api' && <ApiTab />}
 
           {/* Save Button (only for tabs that save through main page) */}
-          {activeTab !== 'ebook' && activeTab !== 'bookdate' && activeTab !== 'notifications' && activeTab !== 'api' && (
+          {activeTab !== 'ebook' && activeTab !== 'bookdate' && activeTab !== 'notifications' && activeTab !== 'discord' && activeTab !== 'api' && (
             <div className="mt-8 flex gap-4">
               <Button
                 onClick={saveSettings}
@@ -364,7 +377,9 @@ export default function AdminSettings() {
                 <p className="text-sm text-gray-500 dark:text-gray-400 self-center">
                   {activeTab === 'prowlarr'
                     ? 'Please test the Prowlarr connection before saving'
-                    : 'Please test the connection before saving'}
+                    : activeTab === 'paths' && pathsPlacementConflict(settings)
+                      ? pathsPlacementConflict(settings)
+                      : 'Please test the connection before saving'}
                 </p>
               )}
             </div>
@@ -372,5 +387,14 @@ export default function AdminSettings() {
         </div>
       </div>
     </div>
+  );
+}
+
+// useSearchParams (the tab in `?tab=`) needs a Suspense boundary for the static build
+export default function AdminSettings() {
+  return (
+    <Suspense fallback={loadingScreen}>
+      <AdminSettingsContent />
+    </Suspense>
   );
 }

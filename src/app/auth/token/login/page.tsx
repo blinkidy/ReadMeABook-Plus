@@ -11,7 +11,7 @@ import { useAuth } from '@/contexts/AuthContext';
 
 function TokenLoginContent() {
   const router = useRouter();
-  const searchParams = useSearchParams();
+  const searchParams = useSearchParams()!;
   const { setAuthData } = useAuth();
 
   useEffect(() => {
@@ -32,7 +32,12 @@ function TokenLoginContent() {
     })
       .then((res) => res.json())
       .then((data) => {
-        if (data.error) {
+        if (data.pendingApproval) {
+          router.replace(`/login?error=${encodeURIComponent(data.message)}`);
+          return;
+        }
+
+        if (data.error || !data.accessToken) {
           router.replace('/login');
           return;
         }

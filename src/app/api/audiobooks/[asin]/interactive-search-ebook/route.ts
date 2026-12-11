@@ -13,11 +13,13 @@ import { prisma } from '@/lib/db';
 import { getConfigService } from '@/lib/services/config.service';
 import { getProwlarrService } from '@/lib/integrations/prowlarr.service';
 import { rankEbookTorrents, RankedEbookTorrent } from '@/lib/utils/ranking-algorithm';
-import { groupIndexersByCategories } from '@/lib/utils/indexer-grouping';
+import { groupIndexersByCategories, getGroupDescription } from '@/lib/utils/indexer-grouping';
+import { addGroupSearch, logSearchSummary, newSearchStats, recordFailure, recordRunFailure, searchFailureSummary, type SearchStats } from '@/lib/utils/indexer-search-failures';
 import { findPlexMatch } from '@/lib/utils/audiobook-matcher';
 import { getAudibleService } from '@/lib/integrations/audible.service';
 import { RMABLogger } from '@/lib/utils/logger';
-import { resolveInteractiveSearchAccess } from '@/lib/utils/permissions';
+import { denyWithoutInteractiveSearchAccess } from '@/lib/middleware/interactive-search-access';
+import { stripProwlarrKeyFromResults } from '@/lib/services/download-selection-guard';
 import { getLanguageForRegion } from '@/lib/constants/language-config';
 import type { AudibleRegion } from '@/lib/types/audible';
 import {
@@ -26,6 +28,8 @@ import {
   getSlowDownloadLinks,
 } from '@/lib/services/ebook-scraper';
 import { cleanIndexerSearchTitle } from '@/lib/utils/search-title';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { trimTrailingSlashes } from '@/lib/utils/url';
 
 const logger = RMABLogger.create('API.Audiobooks.InteractiveSearchEbook');
 
@@ -75,20 +79,12 @@ export async function POST(
       const { asin } = await params;
 
       // Check interactive search access permission
-      if (req.user) {
-        const callingUser = await prisma.user.findUnique({
-          where: { id: req.user.id },
-          select: { role: true, interactiveSearchAccess: true },
-        });
-        if (!callingUser || !(await resolveInteractiveSearchAccess(callingUser.role, callingUser.interactiveSearchAccess))) {
-          return NextResponse.json(
-            { error: 'Forbidden', message: 'You do not have interactive search access. Contact your admin to enable this permission.' },
-            { status: 403 }
-          );
-        }
-      }
+      const accessDenied = await denyWithoutInteractiveSearchAccess(req.user?.id);
+      if (accessDenied) return accessDenied;
 
-      const body = await request.json().catch(() => ({}));
+      const bodyResult = await readJsonBody(request, { fallback: {} });
+      if (!bodyResult.ok) return bodyResult.response;
+      const body = bodyResult.data;
       const customTitle = body.customTitle as string | undefined;
 
       if (!asin || asin.length !== 10) {
@@ -241,14 +237,18 @@ export async function POST(
         );
       }
 
+      const indexerSearchStats = newSearchStats(); // failed searches are reported, not taken for "nothing found" (#522)
       if (isIndexerSearchEnabled) {
         searchPromises.push(
           searchIndexersForInteractive(
             searchTitle,
             audiobook.author,
-            format
+            format,
+            Boolean(customTitle),
+            indexerSearchStats
           ).catch((err) => {
             logger.error(`Indexer search failed: ${err.message}`);
+            recordRunFailure(indexerSearchStats, err);
             return null;
           })
         );
@@ -280,7 +280,8 @@ export async function POST(
       logger.info(`Found ${combinedResults.length} total ebook results`);
 
       return NextResponse.json({
-        results: combinedResults,
+        results: await stripProwlarrKeyFromResults(combinedResults),
+        searchFailures: searchFailureSummary(indexerSearchStats),
         searchTitle,
         preferredFormat: format,
         audiobookId: audiobook.id,
@@ -354,7 +355,7 @@ async function searchAnnasArchiveForInteractive(
     indexer: "Anna's Archive",
     publishDate: new Date(),
     downloadUrl: slowLinks[0],
-    infoUrl: `${baseUrl}/md5/${md5}`,
+    infoUrl: `${trimTrailingSlashes(baseUrl)}/md5/${md5}`,
 
     score,
     finalScore: score,
@@ -383,7 +384,9 @@ async function searchAnnasArchiveForInteractive(
 async function searchIndexersForInteractive(
   title: string,
   author: string,
-  preferredFormat: string
+  preferredFormat: string,
+  exactTitle: boolean, // a custom title: sent as given, no fallback queries (#316)
+  searchStats: SearchStats
 ): Promise<EbookSearchResult[]> {
   const configService = getConfigService();
 
@@ -426,18 +429,23 @@ async function searchIndexersForInteractive(
   const allResults = [];
 
   for (const group of groups) {
+    const groupStats = newSearchStats();
     try {
-      const groupResults = await prowlarr.search(title, {
+      // "title author" then "title", deduped (same as audiobook search)
+      const groupResults = await prowlarr.searchWithVariations(title, author, {
         categories: group.categories,
         indexerIds: group.indexerIds,
         minSeeders: 0,
         maxResults: 100,
-      });
+      }, { exactTitle }, groupStats);
       allResults.push(...groupResults);
     } catch (error) {
       logger.error(`Group search failed: ${error instanceof Error ? error.message : 'Unknown'}`);
+      recordFailure(groupStats, '(whole group)', error);
     }
+    addGroupSearch(searchStats, groupStats, getGroupDescription(group), logger);
   }
+  logSearchSummary(logger, searchStats);
 
   logger.info(`Found ${allResults.length} results from indexers`);
 
@@ -458,9 +466,9 @@ async function searchIndexersForInteractive(
     indexerPriorities,
     flagConfigs,
     requireAuthor: false,
+    enforceSizeCap: false, // List oversized ebooks; the user decides (#323)
     stopWords: rankLangConfig.stopWords,
     characterReplacements: rankLangConfig.characterReplacements,
-    skipSizeFilter: true, // Interactive mode - let the user decide, don't hard-drop large files
   });
 
   // Convert to unified result type

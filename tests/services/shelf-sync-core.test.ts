@@ -73,7 +73,7 @@ describe('shelf sync core request media type', () => {
         title: 'Shelf Book',
         author: 'Shelf Author',
       }),
-      { mediaType: 'epub' },
+      { mediaType: 'epub', automatic: true },
     );
   });
 
@@ -98,7 +98,7 @@ describe('shelf sync core request media type', () => {
       expect.objectContaining({
         asin: 'B00SHELF01',
       }),
-      { mediaType: 'audiobook' },
+      { mediaType: 'audiobook', automatic: true },
     );
   });
 
@@ -131,7 +131,7 @@ describe('shelf sync core request media type', () => {
         author: 'T.J. Newman',
         coverArtUrl: 'https://example.com/drowning.jpg',
       },
-      { mediaType: 'epub' },
+      { mediaType: 'epub', automatic: true },
     );
     expect(audibleSearchMock).not.toHaveBeenCalled();
     expect(stats).toEqual(expect.objectContaining({

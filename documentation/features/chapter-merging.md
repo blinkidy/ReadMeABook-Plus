@@ -76,6 +76,7 @@ Detection now uses a **permissive heuristic** instead of strict filename pattern
 1. **Primary:** Use embedded track numbers if all files have sequential track metadata
 2. **Fallback:** Use natural filename sorting if metadata incomplete
 3. **Validation:** Compare both methods when available for confidence
+4. **Multi-disc sources** (`CD1/`, `Disc 2/`): the organizer passes its disc-by-disc order (`analyzeChapterFiles(files, logger, keepOrder=true)`; every file tagged 1..N: tag order; else root files, discs by number, tags 1..N across the discs, else per disc by distinct tags, else natural) and the merger keeps it. Rule: [multi-disc-folders.md](multi-disc-folders.md)
 
 **Why This Works Better:**
 - Catches edge cases like `Andy Weir - Project Hail Mary - 03.mp3` (doesn't match patterns)
@@ -87,7 +88,7 @@ Detection now uses a **permissive heuristic** instead of strict filename pattern
 - Less than 3 audio files
 - Mixed formats (some MP3, some M4A)
 - Single file downloads
-- Unsupported formats
+- Unsupported formats (not in `CHAPTER_MERGE_FORMATS`: `.ogg`, `.opus`, `.aa`, `.aax`); `.aac` chapters merge (re-encoded)
 
 ### Chapter Metadata Generation
 
@@ -101,7 +102,11 @@ Detection now uses a **permissive heuristic** instead of strict filename pattern
 2. **From metadata:** Use embedded title tag (only if chapter-specific)
    - Automatically detects if title metadata is the book title (appears in >80% of files)
    - Skips metadata that matches the book title to avoid "every chapter named the same"
-3. **Fallback numbering:** "Chapter 1", "Chapter 2" if no name found
+   - Embedded numbered tags (`Chapter 1`, `Chapter 01`, `CHAPTER 10`) are kept as written, so an intro does not shift the numbers: `Intro & Dedication`, `Chapter 1`, `Chapter 2` stay unchanged (#509)
+   - Set check (`analyzeChapterFiles`, after ordering): numbered tags are kept only if every title in the set is distinct, compared case- and space-folded with the number parsed (`Chapter 01` = `Chapter 1`), fallback titles of untagged files included. Any repeat (per-disc tags restarting at `Chapter 1`, an untagged intro whose fallback is `Chapter 1`) → the whole set uses fallback numbering, as before #509
+   - Log: `Chapter titles: keeping N embedded "Chapter N" title(s) ...` or `Chapter titles: "<title>" repeats across the set - dropping embedded "Chapter N" titles, numbering chapters by position`
+   - `Track N`, bare numbers and `Part N` tags still use fallback numbering
+3. **Fallback numbering:** "Chapter 1", "Chapter 2" if no name found (by position in the chosen order)
 
 **Book Title Detection (NEW):**
 - Analyzes all files to detect if title metadata contains the book title instead of chapter names
@@ -110,7 +115,9 @@ Detection now uses a **permissive heuristic** instead of strict filename pattern
 - Logs detection: "Detected book title in metadata: [title] (appears in X/Y files)"
 
 **Chapter Timing:**
-- Calculate from individual file durations using ffprobe
+- Each chapter's audio content measured from its packets (`measureChapterContent`, `merge-verification.ts`; `probeAudioContent`, `audio-content.ts`): one frame per packet minus discarded samples (Skip Samples side data: LAME gapless delay/padding, AAC priming). `format.duration` is an estimate for e.g. VBR MP3 without a Xing header. Used for the markers, the 2% check and source verification. The concat list has no `duration` lines (they made the timeline, not the audio, decide verification, and added gaps to LAME gapless MP3s)
+- Any chapter unmeasurable (or measuring takes over 30 min): falls back to `format.duration` estimates, merge never verified (sources kept)
+- Cost: one packet walk per chapter (4 in parallel) and one of the output, about 100 s per pass for a 40 h book; each walk has a 10 min timeout
 - Format: FFMETADATA1 standard
 - Timestamps in milliseconds
 
@@ -132,6 +139,8 @@ title=Chapter 2: The Journey
 
 ### FFmpeg Implementation
 
+- **No shell:** ffprobe/ffmpeg run via `execFile`/`spawn` argv arrays (paths + metadata values passed verbatim, no quoting/escaping); disk space via `fs.statfs`; concat input limited by `-protocol_whitelist file`
+
 **For M4A/M4B files (same format, no re-encode):**
 ```bash
 # 1. Create concat list
@@ -142,11 +151,12 @@ echo "file '/path/ch02.m4a'" >> filelist.txt
 # [Create chapters.txt with timing from durations]
 
 # 3. Merge with chapters (v2 - enhanced)
-ffmpeg -y -f concat -safe 0 -i filelist.txt \
+ffmpeg -y -f concat -safe 0 -protocol_whitelist file -i filelist.txt \
   -i chapters.txt \
   -map_metadata 1 \
   -map 0:a \
   -codec copy \
+  -movie_timescale 1000 \          # #511: chapter-safe timescale (only when the muxer lists it)
   -movflags +faststart \           # NEW: Index at beginning (instant playback)
   -fflags +genpts \                 # NEW: Regenerate timestamps
   -avoid_negative_ts make_zero \    # NEW: Handle negative timestamps
@@ -165,11 +175,13 @@ ffmpeg -y -f concat -safe 0 -i filelist.txt \
 ```bash
 # Re-encode to M4B (AAC) with quality preservation
 # Uses libfdk_aac if available (higher quality) or native aac with VBR
-ffmpeg -y -f concat -safe 0 -i filelist.txt \
+ffmpeg -y -f concat -safe 0 -protocol_whitelist file -i filelist.txt \
   -i chapters.txt \
   -map_metadata 1 \
   -map 0:a \
+  -af asetpts=N/SR/TB \              # Timestamps from the sample count (only when all chapters decode alike)
   -c:a libfdk_aac -vbr 4 \          # High quality AAC (or: -c:a aac -q:a <quality> -profile:a aac_low)
+  -movie_timescale 1000 \            # #511 (only when the muxer lists it)
   -movflags +faststart \             # CRITICAL: Instant playback
   -fflags +genpts \                  # Fix timestamps (regenerates presentation timestamps)
   -avoid_negative_ts make_zero \     # Handle edge cases
@@ -193,9 +205,12 @@ ffmpeg -y -f concat -safe 0 -i filelist.txt \
 
 **Critical Flags (v2):**
 - **`-movflags +faststart`**: Moves moov atom to file beginning → instant playback (fixes 1-min delay)
+- **`-movie_timescale 1000`** (#511): FFmpeg 9's default timescale (LCM of the stream time bases) overflows a merged chapter longer than 12.4 h at 48 kHz (13.5 h at 44.1 kHz) and drops it from the chapter track. `movieTimescaleArgs()` adds it when `ffmpeg -h muxer=mp4` lists it (FFmpeg 5.0+); the ffmetadata is already 1/1000, so chapter times are unchanged ([file-organization.md](../phase3/file-organization.md#mp4-movie-timescale-511))
+- **ASIN:** not passed to ffmpeg (its mp4 muxer drops freeform keys) and not written by the merger: file-organizer adds it to the file it places (the merged file, or its tagged copy) with the MP4 freeform post-step ([file-organization.md](../phase3/file-organization.md#mp4-freeform-tags)), after the merge's own checks. A failed merge deletes its output only once ffmpeg has started writing it (an earlier failure leaves a file already at that path alone). Codec-copy timeout: at least `ffmpegRemuxTimeoutMs(estimated size)`. The organizer's disk check counts 1x the merged size, +1x with an ASIN (post-step copy), +1x with tagging on (tagged copy)
 - **`-fflags +genpts`**: Regenerates presentation timestamps for audio/video → fixes seeking/timing issues at concat boundaries
 - **`-avoid_negative_ts make_zero`**: Handles negative timestamps at concat boundaries
 - **`-max_muxing_queue_size 9999`**: Prevents buffer overflow on long audiobooks (16h+)
+- **`-af asetpts=N/SR/TB`** (re-encode only): timestamps rebuilt from the decoded sample count. The concat demuxer starts each chapter at the previous one's container duration, an estimate for ADTS `.aac` (always) and VBR MP3 without a Xing/VBRI header (error grows with chapter length; a quiet intro makes it ~3x). Only when every chapter decodes to the same sample rate, channels, layout and sample format (`sameDecodedFormat`, from the measurement probe): a format change rebuilds ffmpeg's filter graph and restarts the count (output broken). Mixed-format sets and unmeasured chapters keep container timestamps (then the timeline check catches far-off estimates). Not for codec copy
 
 ### File Naming
 
@@ -219,6 +234,8 @@ ffmpeg -y -f concat -safe 0 -i filelist.txt \
   ↳ Audio quality for MP3 conversion: [128kbps ▼]
   ↳ ☑ Delete original chapter files after merge
 ```
+
+**Audiobookshelf mode:** the merge checkbox sits in the Library files section and is disabled while File placement is a hard link; a linked book is never merged, even with a stored merge setting ([library-placement.md](library-placement.md)).
 
 **Setup wizard (Paths step):**
 - Checkbox: "Merge chapter files" (default: unchecked)
@@ -309,12 +326,21 @@ All chapter merging decisions are **fully logged** for user transparency:
 3. Mark request as "available" (not failed)
 4. User can manually merge later or enable setting
 
+### Merge progress (#216)
+- **Shown:** processing requests read "Organizing files", or "Merging chapters" + percent + bar while the merge's ffmpeg runs. Labels from `requestPhase(status, progress)` (`src/lib/constants/request-statuses.ts`), shared by the My Requests card (Profile too), the admin request table (muted line `Merging chapters · 42%` under the badge; `/api/admin/requests` carries `progress`) and the Library card ([library-view.md](library-view.md)). No ETA, no setting. Downloaded and every other status unchanged. Details modal unchanged.
+- **Carrier:** `request.progress`, no schema change. While `processing` it is 100, except 0-99 while the merge's ffmpeg runs (contract: [database.md](../backend/database.md)).
+- **Merger:** `MergeOptions.onProgress(percent)`: 0 just before spawn, each whole-percent change of the newest `time=` in a stderr chunk (hours `\d+`), `floor`, capped at 99; 100 in a `finally` once ffmpeg exits (success, non-zero exit, spawn error, timeout). Total ≤ 0 or merge stopped before ffmpeg → never called. Called inside try/catch (a throw from the stderr listener would end the process). Log throttle unchanged.
+- **Reporter:** `src/lib/utils/merge-progress.ts` `createMergeProgressReporter(requestId, logger)`, one per audiobook organize (`organize-files.processor.ts` → `PlacementOptions.onMergeProgress` → `MergeOptions.onProgress`). First value and 100 written at once; between them a changed percent at most once per 10 s (`MERGE_PROGRESS_WRITE_INTERVAL_MS`; the newest held-back value is written when the interval ends). Writes are `updateMany where { id, status: 'processing', deletedAt: null }` + `updatedAt`, one at a time; errors logged and dropped. **Closed** after `report(100)` or `settle()`: later calls do nothing (ffmpeg's last stats line after a timeout kill arrives after the 100). The processor awaits `settle()` after `organize()` (writes 100 if a lower value was written; a final 100 that failed is issued once more) before any status write. ≤ ~102 writes per merge.
+- **Restart:** `resetInterruptedMergeProgress()` in app init, before the scheduler starts (non-fatal, once per process: `mergeResetDone` in the init state, so a retried init never resets a live merge): `processing` rows with progress < 100 → 100 (ffmpeg dies with the process).
+- **Ebooks, single files, merge off/skipped/failed:** "Organizing files" throughout; a failed merge shows the bar, then "Organizing files" for the fallback.
+- **Known:** queued manual/bulk imports read "Organizing files" while they wait for a worker. During the `+faststart` pass the bar sits at 99.
+
 **Failure scenarios with logging:**
 - Feature disabled → Logs: "Chapter merging disabled in settings"
 - Too few files → Logs: "Only X file(s) - not enough for chapter merge"
 - Mixed formats → Logs: "Mixed formats detected - skipping merge"
 - Insufficient disk space → Logs: "Insufficient disk space for merge"
-- FFmpeg crash/timeout → Logs: "FFmpeg merge failed: [error details]"
+- FFmpeg crash/timeout → Logs: "FFmpeg merge failed: [error details]"; details = ffmpeg's newest error lines (else newest lines), split on `\r` and `\n`, stats lines skipped, ≤ 5 lines and 1,000 chars, else "FFmpeg exited with code N" (`src/lib/utils/ffmpeg-stderr.ts`; only the last 64 KB of stderr is kept, progress reads each chunk)
 - Corrupted source files → Logs: "Failed to probe audio file: [error]"
 
 ## Technical Implementation
@@ -349,7 +375,7 @@ interface MergeResult {
 
 // Main functions
 async function detectChapterFiles(files: string[], logger?: JobLogger): Promise<boolean>;
-async function analyzeChapterFiles(filePaths: string[], logger?: JobLogger): Promise<ChapterFile[]>;
+async function analyzeChapterFiles(filePaths: string[], logger?: JobLogger, keepOrder = false): Promise<ChapterFile[]>; // keepOrder: a multi-disc import's order, no metadata/filename decision
 async function probeAudioFile(filePath: string): Promise<AudioProbeResult>;
 async function mergeChapters(chapters: ChapterFile[], options: MergeOptions, logger?: JobLogger): Promise<MergeResult>;
 function formatDuration(ms: number): string;
@@ -402,7 +428,7 @@ if (audioFiles.length > 1) {
           narrator: audiobook.narrator,
           year: audiobook.year,
           asin: audiobook.asin,
-          outputPath: path.join(this.tempDir, `${audiobook.title}.m4b`)
+          outputPath: path.join(runDir, `${audiobook.title}.m4b`) // runDir: this run's own merge-* folder under TEMP_DIR
         }, logger);
 
         if (mergeResult.success) {
@@ -467,9 +493,16 @@ timeout = 5 minutes + (chapter_count * 30 seconds)
 
 All merged files are validated before marked successful:
 
-1. **Duration Check:** Expected vs actual duration (within 2% tolerance)
-2. **Decode Test:** FFmpeg attempts to decode first and last 10 seconds (catches corruption/truncation)
-3. **Size Check:** File size reasonable for duration (~0.4MB/min minimum, accommodates 64kbps encoding)
+1. **Output Check (`checkMergedOutput`):** the merge is discarded (files organized individually) when its timeline does not match its audio (any gap, or its end more than 1 s + 50 ms/chapter from its audio: e.g. mixed-format VBR MP3 without a Xing header, placed at ffprobe's estimates, leaving holes the chapter markers don't know about), or when a re-encode is more than 1 s short of the chapters' content (a chapter read short: with rebuilt timestamps that leaves no gap, only less audio). Only gaps are checked when the audio could not be compared. A short codec copy is not discarded here (source verification keeps the sources)
+2. **Duration Check:** the chapters' measured content vs the merged file's audio as `verifyMergedContent` measures it (within 2% tolerance; container `format.duration` only when chapters or output could not be measured); a failure discards the merge
+3. **Decode Test:** FFmpeg attempts to decode first and last 10 seconds (catches corruption/truncation)
+4. **Size Check:** File size reasonable for duration (~0.4MB/min minimum, accommodates 64kbps encoding)
+5. **Source verification (`durationVerified`):** chapter files count as imported (and may be cleaned up) only when the merged file holds all the audio the chapters held when measured just before the merge (`verifyMergedContent`, `src/lib/utils/merge-verification.ts`), and has no timeline gap:
+   - Codec copy (`.m4a`/`.m4b`/`.mp4`): output packet count == sum of the chapters' packet counts, and packets × frame equal (same frame/sample rate). Exact, no window: in the merged file each later chapter's priming packet and trimmed last packet count as full frames (~69 ms/boundary at 22.05 kHz, ~35 ms at 44.1 kHz), a surplus that would cancel real loss inside any window. Reported `actualDuration` = chapters' content minus the missing packets
+   - Re-encode (MP3/FLAC/AAC → AAC): content at most 1 s short (more fails the merge, see 1), at most 1 s + 50 ms/chapter long (measured re-encodes: 0-50 ms long at 3-80 chapters, also ADTS and Xing-less MP3 with rebuilt timestamps). A shortfall is lost audio, so it gets no per-chapter allowance
+   - Otherwise the merge is kept but the sources stay (request message "merged file kept; sources kept"; log `Merged audio not verified: <reason>`)
+   - Not the end timestamp: when a chapter reads short during the merge, ffmpeg bridges the hole with one stretched packet and the output still ends at full length; a gap is a packet over 2 frames or a forward timestamp jump (over 0.25 s), and a gap fails the merge (timeline check). A percentage window is not used: on long books it let a merge that lost whole chapters through (2% of 13 h is over 15 min). It checks the amount of audio, not its bytes. See [file-organization.md](../phase3/file-organization.md#verified-import-delete-only-what-reached-the-library)
+6. **No `-xerror`:** a single bad frame must not drop the whole merge (codec-copy AAC concatenation also routinely reports non-monotonic DTS at chapter boundaries); `durationVerified` decides whether the sources may be cleaned up
 
 **If validation fails:**
 - Corrupt file is deleted
@@ -498,6 +531,7 @@ All merged files are validated before marked successful:
 | Missing chapters (1, 2, 4) | Merge available, log warning |
 | Single chapter file | Skip merge (not a multi-file book) |
 | No chapter indicators | Skip merge, copy individually |
+| File path contains line break or NUL | Merge refused (concat list is line-based), copy individually |
 
 ### Error Handling
 
@@ -514,6 +548,7 @@ All merged files are validated before marked successful:
 **Cleanup:**
 - Always remove temp concat lists
 - Remove temp merged file on failure
+- The organizer merges into a `merge-*` folder of the run's own under TEMP_DIR and removes it after placement ([file-organization.md](../phase3/file-organization.md#temp-names-per-run-629))
 - Keep original files if merge fails
 
 ## Performance Considerations
@@ -648,6 +683,10 @@ All merged files are validated before marked successful:
 - [ ] Preview merged file before finalizing
 - [ ] Manual chapter editing UI
 - [ ] Parallel chapter processing (analyze while downloading)
+
+## Fixed Issues
+
+- **#509 Intro shifted chapter numbers:** files tagged `Intro`, `Chapter 1`, `Chapter 2` with no titles in their names were merged as `Intro`, `Chapter 2`, `Chapter 3` (every `Chapter N` tag counted as generic and replaced by position). Fix: numbered tags are kept when the set's titles are distinct (see Chapter Naming Strategy); repeated tags fall back to position numbering. Tests: `tests/utils/chapter-merger.titles.test.ts`
 
 ## Related Documentation
 

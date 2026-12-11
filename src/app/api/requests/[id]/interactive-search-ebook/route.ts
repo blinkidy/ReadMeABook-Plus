@@ -7,13 +7,16 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { requireAuth, requireAdmin, AuthenticatedRequest } from '@/lib/middleware/auth';
+import { requireAuth, AuthenticatedRequest } from '@/lib/middleware/auth';
+import { denyWithoutInteractiveSearchAccess } from '@/lib/middleware/interactive-search-access';
 import { prisma } from '@/lib/db';
 import { getConfigService } from '@/lib/services/config.service';
 import { getProwlarrService } from '@/lib/integrations/prowlarr.service';
 import { rankEbookTorrents, RankedEbookTorrent } from '@/lib/utils/ranking-algorithm';
 import { groupIndexersByCategories, getGroupDescription } from '@/lib/utils/indexer-grouping';
+import { addGroupSearch, logSearchSummary, newSearchStats, recordFailure, recordRunFailure, searchFailureSummary, type SearchStats } from '@/lib/utils/indexer-search-failures';
 import { RMABLogger } from '@/lib/utils/logger';
+import { stripProwlarrKeyFromResults } from '@/lib/services/download-selection-guard';
 import { getLanguageForRegion } from '@/lib/constants/language-config';
 import type { AudibleRegion } from '@/lib/types/audible';
 import {
@@ -22,6 +25,9 @@ import {
   getSlowDownloadLinks,
 } from '@/lib/services/ebook-scraper';
 import { cleanIndexerSearchTitle } from '@/lib/utils/search-title';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { trimTrailingSlashes } from '@/lib/utils/url';
+import { refuseAccessRequest } from '@/lib/services/access-request-guard';
 
 const logger = RMABLogger.create('API.InteractiveSearchEbook');
 
@@ -61,26 +67,57 @@ export interface EbookSearchResult {
   downloadUrls?: string[];
 }
 
+type SearchUser = NonNullable<AuthenticatedRequest['user']>;
+
+/** Runs the handler for a signed-in user with interactive search access (owner check is per request). */
+async function withSearchAccess(
+  req: AuthenticatedRequest,
+  handler: (user: SearchUser) => Promise<NextResponse>
+): Promise<NextResponse> {
+  if (!req.user) {
+    return NextResponse.json({ error: 'Unauthorized', message: 'User not authenticated' }, { status: 401 });
+  }
+  const accessDenied = await denyWithoutInteractiveSearchAccess(req.user.id);
+  if (accessDenied) return accessDenied;
+  return handler(req.user);
+}
+
+/**
+ * POST /api/requests/[id]/interactive-search-ebook
+ * Owner or admin. Searches ebook sources for an ebook request, or for an available audiobook request's ebook.
+ */
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   return requireAuth(request, async (req: AuthenticatedRequest) => {
-    return requireAdmin(req, async () => {
+    return withSearchAccess(req, async (user) => {
       try {
         const { id: parentRequestId } = await params;
-        const body = await request.json().catch(() => ({}));
+        const bodyResult = await readJsonBody(request, { fallback: {} });
+        if (!bodyResult.ok) return bodyResult.response;
+        const body = bodyResult.data;
         const customTitle = body.customTitle as string | undefined;
 
-        // Get the request (can be audiobook parent or direct ebook request)
-        const requestRecord = await prisma.request.findUnique({
-          where: { id: parentRequestId },
+        // Get the request (can be audiobook parent or direct ebook request); a deleted one is 404
+        const requestRecord = await prisma.request.findFirst({
+          where: { id: parentRequestId, deletedAt: null },
           include: { audiobook: true },
         });
 
         if (!requestRecord) {
           return NextResponse.json({ error: 'Request not found' }, { status: 404 });
         }
+
+        if (requestRecord.userId !== user.id && user.role !== 'admin') {
+          return NextResponse.json(
+            { error: 'Forbidden', message: 'You do not have access to this request' },
+            { status: 403 }
+          );
+        }
+        // An access request (#624) is never searched, downloaded or imported, in any status, for any role
+        const accessRefusal = await refuseAccessRequest(parentRequestId);
+        if (accessRefusal) return accessRefusal;
 
         // Support two flows:
         // Flow A (sidecar): Audiobook request in downloaded/available state
@@ -160,14 +197,18 @@ export async function POST(
           );
         }
 
+        const indexerSearchStats = newSearchStats(); // failed searches are reported, not taken for "nothing found" (#522)
         if (isIndexerSearchEnabled) {
           searchPromises.push(
             searchIndexersForInteractive(
               searchTitle,
               audiobook.author,
-              format
+              format,
+              Boolean(customTitle),
+              indexerSearchStats
             ).catch((err) => {
               logger.error(`Indexer search failed: ${err.message}`);
+              recordRunFailure(indexerSearchStats, err);
               return null;
             })
           );
@@ -199,7 +240,8 @@ export async function POST(
         logger.info(`Found ${combinedResults.length} total ebook results`);
 
         return NextResponse.json({
-          results: combinedResults,
+          results: await stripProwlarrKeyFromResults(combinedResults),
+          searchFailures: searchFailureSummary(indexerSearchStats),
           searchTitle,
           preferredFormat: format,
         });
@@ -273,7 +315,7 @@ async function searchAnnasArchiveForInteractive(
     indexer: "Anna's Archive",
     publishDate: new Date(),
     downloadUrl: slowLinks[0],
-    infoUrl: `${baseUrl}/md5/${md5}`,
+    infoUrl: `${trimTrailingSlashes(baseUrl)}/md5/${md5}`,
 
     score,
     finalScore: score,
@@ -302,7 +344,9 @@ async function searchAnnasArchiveForInteractive(
 async function searchIndexersForInteractive(
   title: string,
   author: string,
-  preferredFormat: string
+  preferredFormat: string,
+  exactTitle: boolean, // a custom title: sent as given, no fallback queries (#316)
+  searchStats: SearchStats
 ): Promise<EbookSearchResult[]> {
   const configService = getConfigService();
 
@@ -345,18 +389,23 @@ async function searchIndexersForInteractive(
   const allResults = [];
 
   for (const group of groups) {
+    const groupStats = newSearchStats();
     try {
-      const groupResults = await prowlarr.search(title, {
+      // "title author" then "title", deduped (same as audiobook search)
+      const groupResults = await prowlarr.searchWithVariations(title, author, {
         categories: group.categories,
         indexerIds: group.indexerIds,
         minSeeders: 0,
         maxResults: 100,
-      });
+      }, { exactTitle }, groupStats);
       allResults.push(...groupResults);
     } catch (error) {
       logger.error(`Group search failed: ${error instanceof Error ? error.message : 'Unknown'}`);
+      recordFailure(groupStats, '(whole group)', error);
     }
+    addGroupSearch(searchStats, groupStats, getGroupDescription(group), logger);
   }
+  logSearchSummary(logger, searchStats);
 
   logger.info(`Found ${allResults.length} results from indexers`);
 
@@ -378,9 +427,9 @@ async function searchIndexersForInteractive(
     indexerPriorities,
     flagConfigs,
     requireAuthor: false,
+    enforceSizeCap: false, // List oversized ebooks; the user decides (#323)
     stopWords: rankLangConfig.stopWords,
     characterReplacements: rankLangConfig.characterReplacements,
-    skipSizeFilter: true, // Interactive mode - let the user decide, don't hard-drop large files
   });
 
   // Log ranking debug info (same format as search-ebook.processor.ts)

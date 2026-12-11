@@ -4,7 +4,8 @@
  *
  * Pre-rank filter applied by every automatic search path (audiobook, ebook, RSS)
  * to remove releases already on a request's blocklist. Matches case-insensitive
- * on release name and exact on hash (when both sides have one).
+ * on release name, and on hash when both sides have one (a torrent hash's hex and
+ * base32 forms, in either letter case, match each other).
  *
  * `grab_fail` entries (indexer failed to serve the download) are scoped to the
  * indexer that failed: ebook releases from different indexers often share an
@@ -19,6 +20,7 @@
 
 import { getBlocklistForRequest } from '@/lib/services/blocklist.service';
 import { normalizeReleaseKey } from '@/lib/utils/release-key';
+import { torrentHashForms } from '@/lib/integrations/torrent-ids';
 
 export interface FilterableResult {
   title: string;
@@ -39,6 +41,8 @@ export interface FilterBlockedResultsOutput<T> {
  * - Hash: exact, only when both the result and a blocklist row have one.
  * - `grab_fail` rows with an indexerId only match results from that indexer;
  *   grab_fail rows without one fall back to global matching.
+ * - Hash: only when both the result and a blocklist row have one; every form of a
+ *   torrent hash (`torrentHashForms`), so the same torrent from another indexer is caught.
  *
  * Returns the original array unchanged when there are no results or no
  * blocklist rows — both are common hot-path cases, so we short-circuit.
@@ -68,21 +72,21 @@ export async function filterBlockedResults<T extends FilterableResult>(
   const globalHashes = new Set(
     blocklist
       .filter(b => b.releaseHash && !isIndexerScoped(b))
-      .map(b => b.releaseHash as string)
+      .flatMap(b => torrentHashForms(b.releaseHash as string))
   );
   const scopedHashes = new Set(
     blocklist
       .filter(b => b.releaseHash && isIndexerScoped(b))
-      .map(b => `${b.indexerId}:${b.releaseHash}`)
+      .flatMap(b => torrentHashForms(b.releaseHash as string).map(hash => `${b.indexerId}:${hash}`))
   );
 
   const kept = results.filter(r => {
     const key = normalizeReleaseKey(r.title);
     if (globalKeys.has(key)) return false;
-    if (r.infoHash && globalHashes.has(r.infoHash)) return false;
+    if (r.infoHash && torrentHashForms(r.infoHash).some(hash => globalHashes.has(hash))) return false;
     if (r.indexerId != null) {
       if (scopedKeys.has(`${r.indexerId}:${key}`)) return false;
-      if (r.infoHash && scopedHashes.has(`${r.indexerId}:${r.infoHash}`)) return false;
+      if (r.infoHash && torrentHashForms(r.infoHash).some(hash => scopedHashes.has(`${r.indexerId}:${hash}`))) return false;
     }
     return true;
   });
