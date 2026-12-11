@@ -413,7 +413,7 @@ describe('AudibleService', () => {
       });
     });
 
-    it('parses Italian durations from /search?node= category rows', async () => {
+    it('parses Italian durations when a genre bestseller chart uses search-result rows', async () => {
       const item = `
         <div class="s-result-item">
           <ul>

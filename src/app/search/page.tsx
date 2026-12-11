@@ -22,7 +22,7 @@ import { describeSearch, hasSearchFilters, readSearchFilters, type SearchFilters
 
 function SearchPageContent() {
   const searchParams = useSearchParams();
-  const queryParam = searchParams.get('q') || '';
+  const queryParam = searchParams?.get('q') || '';
   const [query, setQuery] = useState(queryParam);
   const [debouncedQuery, setDebouncedQuery] = useState(queryParam);
   const [filters, setFilters] = useState<SearchFilters>({});

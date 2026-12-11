@@ -62,7 +62,7 @@ vi.mock('@/lib/db', () => ({
         rating: null, genres: [], lastSyncedAt: null,
       })),
     },
-    plexLibrary: { findMany: async () => [] },
+    plexLibrary: { findFirst: async () => null, findMany: async () => [] },
     audiobook: {
       findMany: async () => [
         { id: 'ab-1', audibleAsin: BOOK_OTHER, requests: [{ id: 'req-1', status: 'pending', userId: 'u-other', user: { plexUsername: 'other-reader' } }] },

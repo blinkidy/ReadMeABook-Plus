@@ -240,7 +240,7 @@ describe('JobQueueService', () => {
       expect.objectContaining({
         requestId: 'req-1',
         jobId: 'job-2',
-        candidates: [{ hash: 'fallback-hash' }],
+        alternateTorrents: [{ hash: 'fallback-hash' }],
       }),
       expect.objectContaining({ priority: 9 })
     );

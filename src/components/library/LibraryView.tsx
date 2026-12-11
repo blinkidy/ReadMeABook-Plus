@@ -30,7 +30,7 @@ export function LibraryView() {
   const prefs = usePreferences();
   const q = useLibraryQuery();
   const { query } = q;
-  const data = useLibrary(query, prefs.hideAudiobookAvailable, prefs.hydrated && !!accessToken);
+  const data = useLibrary(query, prefs.hideLibraryAvailable, prefs.hydrated && !!accessToken);
 
   const [openId, setOpenId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<LibraryItem | null>(null);
@@ -65,7 +65,7 @@ export function LibraryView() {
 
   // A new query scrolls back to the top of the grid (only when scrolled past it).
   const gridTop = useRef<HTMLDivElement>(null);
-  const listKey = JSON.stringify([query, prefs.hideAudiobookAvailable]);
+  const listKey = JSON.stringify([query, prefs.hideLibraryAvailable]);
   const firstKey = useRef(listKey);
   useEffect(() => {
     if (listKey === firstKey.current) return;
@@ -76,7 +76,7 @@ export function LibraryView() {
 
   const clearAll = useCallback(() => {
     q.clearAll();
-    prefs.setHideAudiobookAvailable(false);
+    prefs.setHideLibraryAvailable(false);
   }, [q, prefs]);
 
   const isAdmin = data.viewer?.isAdmin ?? false;
@@ -142,8 +142,9 @@ export function LibraryView() {
             activeFilterCount={activeFilterCount}
             onOpenFilters={() => setSheetOpen(true)}
             view={{
-              hideAudiobookAvailable: prefs.hideAudiobookAvailable,
-              onToggleHideAudiobookAvailable: prefs.setHideAudiobookAvailable,
+              libraryView: true,
+              hideAudiobookAvailable: prefs.hideLibraryAvailable,
+              onToggleHideAudiobookAvailable: prefs.setHideLibraryAvailable,
               squareCovers: prefs.squareCovers,
               onToggleSquareCovers: prefs.setSquareCovers,
               cardSize: prefs.cardSize,
@@ -153,13 +154,13 @@ export function LibraryView() {
 
           <ActiveChips
             query={query}
-            hideAvailable={prefs.hideAudiobookAvailable}
+            hideAvailable={prefs.hideLibraryAvailable}
             requesters={data.facets?.requestedBy ?? []}
             onClearSearch={q.clearSearch}
             onToggleStatus={q.toggleStatus}
             onToggleSource={q.toggleSource}
             onToggleRequestedBy={q.toggleRequestedBy}
-            onShowAvailable={() => prefs.setHideAudiobookAvailable(false)}
+            onShowAvailable={() => prefs.setHideLibraryAvailable(false)}
             onClearAll={clearAll}
           />
         </>

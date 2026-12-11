@@ -8,17 +8,18 @@
 import React from 'react';
 
 interface HideAudiobookAvailableToggleProps {
+  libraryView?: boolean;
   enabled: boolean;
   onToggle: (enabled: boolean) => void;
 }
 
-export function HideAudiobookAvailableToggle({ enabled, onToggle }: HideAudiobookAvailableToggleProps) {
+export function HideAudiobookAvailableToggle({ libraryView = false, enabled, onToggle }: HideAudiobookAvailableToggleProps) {
   return (
     <button
       onClick={() => onToggle(!enabled)}
-      aria-label={enabled ? 'Show titles owned as an audiobook' : 'Hide titles owned as an audiobook'}
+      aria-label={libraryView ? 'Hide available' : enabled ? 'Show titles owned as an audiobook' : 'Hide titles owned as an audiobook'}
       aria-pressed={enabled}
-      title={enabled ? 'Hide owned audiobooks (on)' : 'Hide owned audiobooks (off)'}
+      title={libraryView ? 'Hide available' : enabled ? 'Hide owned audiobooks (on)' : 'Hide owned audiobooks (off)'}
       className={`
         p-1.5 rounded-md transition-all duration-200
         ${enabled

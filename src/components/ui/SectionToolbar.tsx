@@ -14,6 +14,7 @@ import { SquareCoversToggle } from '@/components/ui/SquareCoversToggle';
 import { CardSizeControls } from '@/components/ui/CardSizeControls';
 
 interface SectionToolbarProps {
+  libraryView?: boolean;
   hideAudiobookAvailable: boolean;
   onToggleHideAudiobookAvailable: (v: boolean) => void;
   hideEbookAvailable?: boolean;
@@ -25,6 +26,7 @@ interface SectionToolbarProps {
 }
 
 export function SectionToolbar({
+  libraryView = false,
   hideAudiobookAvailable,
   onToggleHideAudiobookAvailable,
   hideEbookAvailable = false,
@@ -67,7 +69,7 @@ export function SectionToolbar({
     <div className="ml-auto flex items-center gap-1">
       {/* Inline controls — visible at sm and above */}
       <div className="hidden sm:flex items-center gap-1">
-        <HideAudiobookAvailableToggle enabled={hideAudiobookAvailable} onToggle={onToggleHideAudiobookAvailable} />
+        <HideAudiobookAvailableToggle libraryView={libraryView} enabled={hideAudiobookAvailable} onToggle={onToggleHideAudiobookAvailable} />
         {onToggleHideEbookAvailable && <HideEbookAvailableToggle enabled={hideEbookAvailable} onToggle={onToggleHideEbookAvailable} />}
         <SquareCoversToggle enabled={squareCovers} onToggle={onToggleSquareCovers} />
         <CardSizeControls size={cardSize} onSizeChange={onCardSizeChange} />
@@ -121,7 +123,7 @@ export function SectionToolbar({
                   )}
                 </svg>
               </span>
-              <span className="text-gray-700 dark:text-gray-300">Hide Owned Audiobooks</span>
+              <span className="text-gray-700 dark:text-gray-300">{libraryView ? 'Hide available' : 'Hide Owned Audiobooks'}</span>
               {hideAudiobookAvailable && (
                 <span className="ml-auto text-xs text-blue-600 dark:text-blue-400 font-medium">On</span>
               )}

@@ -65,7 +65,7 @@ describe('processSearchIndexers', () => {
     if (penalty === 100) {
       expect(result.success).toBe(false);
       expect(jobQueueMock.addDownloadJob).not.toHaveBeenCalled();
-      expect(prismaMock.request.update).toHaveBeenCalledWith(expect.objectContaining({
+      expect(prismaMock.request.updateMany).toHaveBeenCalledWith(expect.objectContaining({
         data: expect.objectContaining({ status: 'awaiting_search' }),
       }));
     } else {
@@ -251,7 +251,9 @@ describe('processSearchIndexers', () => {
     expect(prowlarrMock.searchWithVariations).toHaveBeenCalledWith(
       'Yesteryear',
       'Caro Claire Burke',
-      expect.objectContaining({ categories: [3030], indexerIds: [1] })
+      expect.objectContaining({ categories: [3030], indexerIds: [1] }),
+      expect.any(Object),
+      expect.any(Object)
     );
   });
 

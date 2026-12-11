@@ -43,6 +43,8 @@ export interface CreateRequestOptions {
   skipAutoSearch?: boolean;
   /** When true, skip the per-user ignore list check (used for manual requests) */
   bypassIgnore?: boolean;
+  /** Discovery swipes skip owned titles even when library access requests are enabled. */
+  allowLibraryAccess?: boolean;
   /** Request media type. EPUB maps to the existing first-class ebook request pipeline. */
   mediaType?: 'audiobook' | 'epub';
   /**
@@ -105,7 +107,7 @@ export async function createRequestForUser(
     );
     if (holding) {
       // Only an exact ASIN match (or a request row) makes an access request; a looser match gets main's answer
-      const refusal = automatic || !grantable(holding) ? ALREADY_AVAILABLE : await accessRequestRefusal(userId, asin);
+      const refusal = automatic || options.allowLibraryAccess === false || !grantable(holding) ? ALREADY_AVAILABLE : await accessRequestRefusal(userId, asin);
       if (refusal) return refusal;
     }
     accessRequest = holding !== null;

@@ -401,7 +401,9 @@ export function AudiobookDetailsModal({
   const advanceRequestId = shouldAdvance
     ? ebookStatus?.existingAudiobookRequestId ?? undefined
     : undefined;
-  const showExplicit = explicitMarkOn && !!user && canRequestAudiobook && requestFormat !== 'epub' && !isEbookRequest;
+  const showExplicit = explicitMarkOn && !!user && !accessRequest && !isEbookRequest
+    && !audiobookAvailable && audiobookEffectiveStatus !== 'denied'
+    && ((canRequestAudiobook && requestFormat !== 'epub') || !!advanceRequestId);
   const sendExplicit = showExplicit && explicit;
   // Advancing sends no mark (select-torrent): a new tick is saved on the request when the pick is
   // confirmed, before the download starts; a failed save starts nothing (#542)
@@ -830,6 +832,7 @@ export function AudiobookDetailsModal({
                     Summary
                   </h3>
                   <p
+                    data-testid="book-summary"
                     ref={descriptionRef}
                     className={`text-gray-700 dark:text-gray-300 leading-relaxed whitespace-pre-wrap text-[15px] ${
                       !descriptionExpanded ? 'line-clamp-4' : ''
@@ -1120,11 +1123,13 @@ export function AudiobookDetailsModal({
                 </div>
               )}
 
+              {audiobookAvailable && libraryAccess && (
+                <LibraryAccessButton audiobook={audiobook} access={libraryAccess} onAccessChange={onLibraryAccessChange} onNotify={showNotification} onRequested={() => { setTimeout(onClose, 1500); onRequestSuccess?.(); }} />
+              )}
+
               {/* Main Action */}
-              <div>
-                {audiobookAvailable && libraryAccess ? (
-                  <LibraryAccessButton audiobook={audiobook} access={libraryAccess} onAccessChange={onLibraryAccessChange} onNotify={showNotification} onRequested={() => { setTimeout(onClose, 1500); onRequestSuccess?.(); }} />
-                ) : bothFormatsAvailable ? (
+              {(!audiobookAvailable || !libraryAccess || requestableFormats.length > 0) && <div>
+                {bothFormatsAvailable ? (
                   <button
                     disabled
                     className="w-full py-3 px-4 rounded-xl font-semibold text-emerald-700 dark:text-emerald-400 bg-emerald-100 dark:bg-emerald-900/30"
@@ -1185,12 +1190,13 @@ export function AudiobookDetailsModal({
                     {!hasEbookInProgress && status.type === 'none' && !ebookAvailable && !audiobookAvailable && 'No request options available'}
                   </button>
                 )}
-              </div>
+              </div>}
             </div>
 
             {canSearchEbook && isEbookRequest && user && user.role !== 'admin' && user.permissions?.interactiveSearch !== false && (
               <button
                 type="button"
+                title="Interactive Search"
                 onClick={() => setShowInteractiveSearchEbook(true)}
                 className="rounded-lg bg-orange-100 px-4 py-2 text-sm font-medium text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
               >
@@ -1212,7 +1218,7 @@ export function AudiobookDetailsModal({
                       Interactive Search
                     </button>
                   )}
-                  {canSearchAudiobook && !['downloading', 'processing', 'searching', 'downloaded', 'completed', 'available'].includes(audiobookEffectiveStatus || '') && (
+                  {!accessRequest && (isEbookRequest ? !ebookAvailable : canSearchAudiobook) && !['downloading', 'processing', 'searching', 'downloaded', 'completed', 'available'].includes((isEbookRequest ? effectiveStatus : audiobookEffectiveStatus) || '') && (
                     <button type="button" onClick={() => setShowManualImport(true)} className="flex items-center gap-3 rounded-xl bg-teal-100 px-4 py-3 text-left text-sm font-medium text-teal-700 transition-colors hover:bg-teal-200 dark:bg-teal-900/30 dark:text-teal-300 dark:hover:bg-teal-900/50">
                       <FolderArrowDownIcon className="h-5 w-5" />
                       Manual Import

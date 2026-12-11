@@ -85,6 +85,12 @@
 - **Indexer categories (audiobook/ebook tabs)** → [settings-pages.md](settings-pages.md#indexer-categories-tabbed)
 - **Per-indexer settings mapping (ratio limit, seeding time, priority)** → [settings-pages.md](settings-pages.md#api-endpoints)
 
+## ReadMeABook Plus
+
+- **First-class EPUB requests, BookOrbit paths, and the format selector** → [Plus README](../README.md), [Docker volumes](deployment/docker.md)
+- **Hardcover-only editions and reviews** → [Hardcover search](integrations/hardcover-search.md)
+- **Plus release workflow and local verification** → [Plus working notes](../CODEX.md)
+
 ## Automation Pipeline
 - **Full pipeline overview** → [phase3/README.md](phase3/README.md)
 - **Search via Prowlarr (torrents + NZBs)** → [phase3/prowlarr.md](phase3/prowlarr.md)

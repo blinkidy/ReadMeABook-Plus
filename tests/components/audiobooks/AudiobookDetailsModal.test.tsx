@@ -117,7 +117,7 @@ describe('AudiobookDetailsModal', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it('renders the trimmed summary in its own scroll box', async () => {
+  it('renders the trimmed summary with paragraph breaks', async () => {
     useAudiobookDetailsMock.mockReturnValue({
       audiobook: { ...audiobookDetails, description: '  First paragraph.\n\nSecond paragraph.  ' },
       isLoading: false,
@@ -129,21 +129,19 @@ describe('AudiobookDetailsModal', () => {
     await act(async () => {});
 
     expect(screen.getByRole('heading', { name: 'Summary' })).toBeInTheDocument();
-    const box = screen.getByTestId('book-summary-scroll');
-    expect(box.querySelector('p')?.textContent).toBe('First paragraph.\n\nSecond paragraph.');
+    const summary = screen.getByTestId('book-summary');
+    expect(summary.textContent).toBe('First paragraph.\n\nSecond paragraph.');
   });
 
-  it('keeps the summary inside a shrinkable column of the modal scroll area (so the card cannot grow)', async () => {
+  it('keeps the expandable summary inside the modal scroll area', async () => {
     const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
     render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
     await act(async () => {});
 
-    // BookSummary's wrapper must be a direct flex item of a min-h-0 column inside the flex scroll area;
-    // without min-h-0 the column refuses to shrink and the whole modal scrolls again.
-    const column = screen.getByTestId('book-summary').parentElement!;
-    expect(column).toHaveClass('flex', 'flex-col', 'min-h-0');
-    expect(column.parentElement).toHaveClass('overflow-y-auto', 'flex', 'flex-col');
+    const summary = screen.getByTestId('book-summary');
+    expect(summary).toHaveClass('line-clamp-4');
+    expect(summary.closest('.overflow-y-auto')).toBeInTheDocument();
   });
 
   it('omits the summary section when the description is only whitespace', async () => {
@@ -159,7 +157,7 @@ describe('AudiobookDetailsModal', () => {
 
     expect(screen.getByText('Detail Book')).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Summary' })).toBeNull();
-    expect(screen.queryByTestId('book-summary-scroll')).toBeNull();
+    expect(screen.queryByTestId('book-summary')).toBeNull();
   });
 
   it('creates requests and auto-closes after success', async () => {
@@ -316,8 +314,8 @@ describe('AudiobookDetailsModal', () => {
       expect(screen.queryByText('Processing')).toBeNull();
       expect(spinners()).toBe(0);
       expect(screen.queryByRole('button', { name: 'Request Audiobook' })).toBeNull();
-      // Interactive Search stays as it was for this view
-      expect(screen.getByTitle('Interactive Search')).toBeInTheDocument();
+      // Plus keeps audiobook search inside the admin disclosure.
+      expect(screen.queryByRole('button', { name: 'Interactive Search' })).toBeNull();
     });
 
     it('from a request card (isAvailable true): Downloaded, not In Your Library', async () => {
@@ -428,7 +426,7 @@ describe('AudiobookDetailsModal', () => {
     render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
 
     await act(async () => {});
-    expect(screen.getByText('4.5')).toBeInTheDocument();
+    expect(screen.getByLabelText('Audible rating 4.5 out of 5')).toBeInTheDocument();
   });
 
   it('renders no duration and no stray "0" when durationMinutes is 0', async () => {

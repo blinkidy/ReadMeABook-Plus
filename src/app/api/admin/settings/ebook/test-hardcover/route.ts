@@ -6,6 +6,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, requireAdmin, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { searchHardcoverBooks } from '@/lib/services/hardcover-api.service';
+import { readJsonBody } from '@/lib/utils/request-body';
 import { RMABLogger } from '@/lib/utils/logger';
 
 const logger = RMABLogger.create('API.Admin.Settings.TestHardcover');
@@ -14,9 +15,11 @@ export async function POST(request: NextRequest) {
   return requireAuth(request, async (req: AuthenticatedRequest) => {
     return requireAdmin(req, async () => {
       try {
-        const { apiKey } = await request.json();
+        const body = await readJsonBody(req);
+        if (!body.ok) return body.response;
+        const apiKey = body.data?.apiKey;
 
-        if (!apiKey || apiKey.startsWith('••••')) {
+        if (typeof apiKey !== 'string' || !apiKey.trim() || apiKey.startsWith('••••')) {
           return NextResponse.json(
             { success: false, message: 'Please enter a Hardcover API key first' },
             { status: 400 }

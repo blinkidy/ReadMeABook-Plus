@@ -365,7 +365,7 @@ describe('Request with torrent route', () => {
       id: 'ab-1',
       title: 'Title',
       author: 'Author',
-    }, expect.objectContaining({ guid: 'guid' }), undefined);
+    }, expect.objectContaining({ guid: 'guid' }));
   });
 });
 

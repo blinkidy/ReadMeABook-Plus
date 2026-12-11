@@ -116,7 +116,7 @@ describe('LibraryView states', () => {
     expect(fetchMock.mock.calls.some((c) => c[0] === BASE)).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'Clear search and filters' }));
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0] === BASE)).toBe(true));
-    expect(JSON.parse(localStorage.getItem('preferences')!).hideAvailable).toBe(false);
+    expect(JSON.parse(localStorage.getItem('preferences')!).hideLibraryAvailable).toBe(false);
   });
 
   it('a failed first load shows the error with Retry', async () => {
@@ -167,7 +167,7 @@ describe('LibraryView grid, chips and query', () => {
     expect(within(chips).getByText('Hiding available')).toBeInTheDocument();
     fireEvent.click(within(chips).getByRole('button', { name: 'Clear all' }));
     await waitFor(() => expect(screen.queryByLabelText('Active filters')).toBeNull());
-    expect(JSON.parse(localStorage.getItem('preferences')!).hideAvailable).toBe(false);
+    expect(JSON.parse(localStorage.getItem('preferences')!).hideLibraryAvailable).toBe(false);
     expect(routerMock.replace).toHaveBeenLastCalledWith('/library', { scroll: false });
   });
 

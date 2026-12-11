@@ -685,7 +685,7 @@ describe('processMonitorDownload', () => {
     });
 
     expect(result.completed).toBe(true);
-    expect(jobQueueMock.addOrganizeJob).toHaveBeenCalledWith('req-reloc', 'a-reloc', '/Book');
+    expect(jobQueueMock.addOrganizeJob).toHaveBeenCalledWith('req-reloc', 'a-reloc', '/Book', undefined, undefined, undefined, 'dh-reloc');
     expect(jobQueueMock.addMonitorJob).not.toHaveBeenCalled();
   });
 

@@ -578,7 +578,7 @@ describe('Request Approval Workflow', () => {
       const storedTorrent = {
         guid: 'g-1',
         title: 'Best Pick',
-        downloadUrl: 'http://dl/1',
+        downloadUrl: 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567',
         indexer: 'MyAnonamouse',
         score: 90,
         finalScore: 99,
@@ -587,14 +587,15 @@ describe('Request Approval Workflow', () => {
         {
           guid: 'g-2',
           title: 'Close Alternative',
-          downloadUrl: 'http://dl/2',
+          downloadUrl: 'magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01',
           indexer: 'Knaben',
+          size: 1024,
           score: 89,
           finalScore: 98,
         },
       ];
 
-      prismaMock.request.findUnique.mockResolvedValue({
+      prismaMock.request.findFirst.mockResolvedValue({
         id: 'req-5',
         status: 'awaiting_approval',
         type: 'audiobook',

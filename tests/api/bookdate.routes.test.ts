@@ -709,7 +709,7 @@ describe('BookDate routes', () => {
       userId: 'user-1',
       title: 'Year Book',
       author: 'Year Author',
-      audnexusAsin: 'ASIN-YEAR',
+      audnexusAsin: 'B000000123',
     } as any);
     prismaMock.bookDateSwipe.create.mockResolvedValueOnce({} as any);
     audibleServiceMock.getAudiobookDetails.mockResolvedValueOnce({
@@ -719,7 +719,7 @@ describe('BookDate routes', () => {
       id: 'ab-year',
       title: 'Year Book',
       author: 'Year Author',
-      audibleAsin: 'ASIN-YEAR',
+      audibleAsin: 'B000000123',
     } as any);
     prismaMock.audiobook.update.mockResolvedValueOnce({ id: 'ab-year' } as any);
     prismaMock.request.findFirst

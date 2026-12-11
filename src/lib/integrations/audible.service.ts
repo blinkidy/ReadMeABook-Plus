@@ -935,11 +935,8 @@ export class AudibleService {
           HTML_MAX_BACKOFF_MS,
         );
 
-        const foundOnPage = this.parseProductListItems(
-          response.data,
-          audiobooks,
-          limit,
-        );
+        const foundOnPage = this.parseProductListItems(response.data, audiobooks, limit)
+          || this.parseSearchResultItems(response.data, audiobooks, limit);
 
         logger.info(`Category ${categoryId}: found ${foundOnPage} books on page ${page}`);
 

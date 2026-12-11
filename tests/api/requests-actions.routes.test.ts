@@ -144,7 +144,7 @@ describe('Request action routes', () => {
 
   it('cleans promotional title suffixes before request interactive search', async () => {
     authRequest.json.mockResolvedValue({ customTitle: 'Yesteryear A GMA Book Club Pick' });
-    prismaMock.request.findUnique.mockResolvedValueOnce({
+    prismaMock.request.findFirst.mockResolvedValueOnce({
       id: 'req-clean-title',
       userId: 'user-1',
       audiobook: { title: 'Yesteryear A GMA Book Club Pick', author: 'Caro Claire Burke', audibleAsin: null },
@@ -169,7 +169,9 @@ describe('Request action routes', () => {
     expect(prowlarrMock.searchWithVariations).toHaveBeenCalledWith(
       'Yesteryear',
       'Caro Claire Burke',
-      expect.objectContaining({ categories: [3030], indexerIds: [1] })
+      expect.objectContaining({ categories: [3030], indexerIds: [1] }),
+      expect.any(Object),
+      expect.any(Object)
     );
     expect(rankTorrentsMock).toHaveBeenCalledWith(
       expect.any(Array),

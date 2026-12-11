@@ -105,7 +105,7 @@ describe('processOrganizeFiles', () => {
       author: 'Author',
       narrator: null,
       coverArtUrl: null,
-      audibleAsin: 'ASIN1',
+      audibleAsin: 'B000000001',
       year: 2020,
       series: 'Test Series',
       seriesPart: '1',
@@ -138,7 +138,7 @@ describe('processOrganizeFiles', () => {
     expect(result.success).toBe(true);
     expect(libraryServiceMock.triggerLibraryScan).toHaveBeenCalledWith('lib-1');
     // Missing series data goes to the (mocked) Audnexus lookup, never the real network.
-    expect(audibleServiceMock.getAudiobookDetails).toHaveBeenCalledWith('ASIN1', { fillSeries: true });
+    expect(audibleServiceMock.getAudiobookDetails).toHaveBeenCalledWith('B000000001', { fillSeries: true });
   });
 
   it('saves the merge progress and has it back at 100 before the downloaded write (#216)', async () => {
@@ -1107,7 +1107,7 @@ describe('processOrganizeFiles', () => {
       warn.mockRestore();
     });
 
-    it('still imports an ebook request at downloaded (its claim refuses cancelled only)', async () => {
+    it('still imports an ebook request at downloaded (Plus completes ebooks at available)', async () => {
       prismaMock.request.findUnique.mockResolvedValue({ id: 'req-d', type: 'ebook', userId: 'u1', user: { plexUsername: 'testuser' } });
       prismaMock.request.updateMany.mockResolvedValue({ count: 1 });
 
@@ -1116,7 +1116,7 @@ describe('processOrganizeFiles', () => {
       await processOrganizeFiles(job).catch((error: unknown) => error);
 
       expect(prismaMock.request.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-        where: { id: 'req-d', deletedAt: null, status: { not: 'cancelled' } },
+        where: { id: 'req-d', deletedAt: null, status: { notIn: ['cancelled', 'available'] } },
       }));
       expect(prismaMock.audiobook.findUnique).toHaveBeenCalledWith({ where: { id: 'a1' } });
     });

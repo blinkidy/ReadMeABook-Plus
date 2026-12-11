@@ -142,6 +142,7 @@ export async function GET(
             audiobookId: audiobook.id,
             type: 'audiobook',
             deletedAt: null,
+            accessRequest: false,
             status: { in: RELEVANT_AUDIOBOOK_STATUSES },
           },
           select: {
