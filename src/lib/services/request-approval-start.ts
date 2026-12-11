@@ -198,7 +198,7 @@ async function startDownload(existing: ApprovalRequest, release: DownloadPick['r
       return;
     }
     // Audiobook or indexer ebook: the download client takes the pre-selected release
-    const candidates = await guardFallbackTorrents(release.fallbackCandidates);
+    const candidates = release.fallbackCandidates ? await guardFallbackTorrents(release.fallbackCandidates) : [];
     await jobQueue.addDownloadJob(
       existing.id,
       { id: existing.audiobook.id, title: existing.audiobook.title, author: existing.audiobook.author },

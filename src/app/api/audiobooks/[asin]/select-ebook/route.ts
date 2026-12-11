@@ -81,7 +81,7 @@ export async function POST(
       const ebookCheck = await guardEbookSelection(selectedEbook);
       if (!ebookCheck.ok) return selectionFailureResponse(ebookCheck);
       selectedEbook = ebookCheck.value;
-      const candidates = selectedEbook.source === 'prowlarr' ? await guardFallbackTorrents(body?.candidates) : [];
+      const candidates = selectedEbook.source === 'prowlarr' && body?.candidates ? await guardFallbackTorrents(body.candidates) : [];
 
       // First, fetch audiobook data from Audible (works for books imported outside RMAB)
       const audibleService = getAudibleService();

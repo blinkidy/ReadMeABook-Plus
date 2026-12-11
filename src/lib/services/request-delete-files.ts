@@ -159,7 +159,7 @@ export async function removeEbookFiles(
 ): Promise<{ deleted: number; keptReason?: string; removedFolders?: string[] }> {
   const record = readPlacements(request.placedEbookFiles);
   if (!record) {
-    const delivered = request.status === 'downloaded' || !!request.completedAt;
+    const delivered = ['downloaded', 'available'].includes(request.status) || !!request.completedAt;
     logger.info(`No ebook placement record for request ${request.id} ("${book.title}"); no ebook file removed`);
     return delivered ? { deleted: 0, keptReason: LEGACY_EBOOK_REASON } : { deleted: 0 };
   }

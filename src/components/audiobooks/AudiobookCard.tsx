@@ -158,6 +158,8 @@ export function AudiobookCard({
         isRequested={audiobook.isRequested || localRequestStatus !== undefined}
         requestStatus={displayAudiobook.requestStatus}
         isAvailable={displayAudiobook.isAvailable}
+        requestId={audiobook.requestId}
+        requestedByUserId={audiobook.requestedByUserId}
         requestedByUsername={audiobook.requestedByUsername}
         hasReportedIssue={audiobook.hasReportedIssue}
         plexGuid={audiobook.plexGuid}

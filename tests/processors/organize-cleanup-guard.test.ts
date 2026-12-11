@@ -54,8 +54,8 @@ const evidenceFor = vi.hoisted(() => async (downloadPath: string) => {
   }
   return files;
 });
-vi.mock('@/lib/utils/file-organizer', () => ({
-  getFileOrganizer: () => ({
+vi.mock('@/lib/utils/file-organizer', () => {
+  const organizer = {
     organize: async (downloadPath: string, ...rest: unknown[]) => {
       const result = await organizerMock.organize(downloadPath, ...rest);
       if (!result || result.records) return result;
@@ -74,8 +74,9 @@ vi.mock('@/lib/utils/file-organizer', () => ({
         record: { source: result.sourceFile, target: result.targetPath, status: 'copied', verified: true },
       };
     },
-  }),
-}));
+  };
+  return { getFileOrganizer: () => organizer, getEbookFileOrganizer: () => organizer };
+});
 vi.mock('@/lib/services/library', () => ({ getLibraryService: () => libraryServiceMock }));
 vi.mock('@/lib/services/config.service', () => ({ getConfigService: () => configMock }));
 vi.mock('@/lib/services/job-queue.service', () => ({ getJobQueueService: () => jobQueueMock }));

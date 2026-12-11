@@ -180,7 +180,7 @@ export async function planPlacedEbookDelete(
   const name = path.basename(entry.path);
   let safe;
   try {
-    safe = await assertSafeLibraryDelete(path.dirname(entry.path), book, { evidence: false });
+    safe = await assertSafeLibraryDelete(path.dirname(entry.path), book, { evidence: false, ebook: true });
   } catch (error) {
     if (error instanceof UnsafeDeleteError) return { kind: 'kept', reason: error.reason };
     return { kind: 'kept', reason: error instanceof Error ? error.message : String(error) };

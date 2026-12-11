@@ -35,6 +35,7 @@ export interface Audiobook {
   requestStatus?: string | null;  // Status of request (if any)
   libraryAccess?: 'request' | 'requested' | 'denied';  // Own ASIN in the library, ABS requester tags on: may ask for access / asked / denied (absent otherwise)
   requestId?: string | null;  // ID of request (if any)
+  requestedByUserId?: string | null;
   requestedByUsername?: string | null;  // Username who requested (only if not current user)
   hasReportedIssue?: boolean;  // True if an open issue exists for this audiobook
   isIgnored?: boolean;  // True if this user has ignored this audiobook from auto-requests

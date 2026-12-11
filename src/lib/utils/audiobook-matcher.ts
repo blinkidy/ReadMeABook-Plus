@@ -74,7 +74,8 @@ function isUnknownAuthor(value: string): boolean {
  * @returns Matched Plex library item or null
  */
 export async function findPlexMatch(
-  audiobook: AudiobookMatchInput
+  audiobook: AudiobookMatchInput,
+  format?: 'audiobook'
 ): Promise<AudiobookMatchResult | null> {
   // Early return if no ASIN provided (prevents empty string matching all records)
   if (!audiobook.asin || audiobook.asin.trim() === '') {
@@ -99,6 +100,7 @@ export async function findPlexMatch(
   // Check both dedicated asin field and plexGuid for backward compatibility
   const plexBooks = await prisma.plexLibrary.findMany({
     where: {
+      ...(format === 'audiobook' ? { plexLibraryId: { not: 'bookorbit' } } : {}),
       OR: [
         { asin: audiobook.asin },
         { plexGuid: { contains: audiobook.asin } },
@@ -130,7 +132,7 @@ export async function findPlexMatch(
   // If no ASIN matches found, fall back to title/author only for BookOrbit
   // rows that came from the local ebook library scanner.
   if (plexBooks.length === 0) {
-    const bookOrbitMatch = await findBookOrbitMatch(audiobook);
+    const bookOrbitMatch = format === 'audiobook' ? null : await findBookOrbitMatch(audiobook);
     if (bookOrbitMatch) {
       matchResult.matchType = 'bookorbit_title_author';
       matchResult.matched = true;

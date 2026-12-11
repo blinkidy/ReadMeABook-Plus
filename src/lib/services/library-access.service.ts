@@ -62,8 +62,8 @@ export async function libraryHolding(book: AudiobookMatchInput, availableRequest
     where: { audiobook: { audibleAsin: book.asin }, ...HOLDING_REQUEST_WHERE },
   })) > 0);
   if (viaRequest) return { via: 'request' };
-  const match = await findPlexMatch(book);
-  if (!match || match.plexGuid.startsWith('bookorbit://')) return null;
+  const match = await findPlexMatch(book, 'audiobook');
+  if (!match) return null;
   const exact = Boolean(match.asin) && match.asin!.toLowerCase() === book.asin.toLowerCase();
   return exact ? { via: 'library', plexGuid: match.plexGuid } : { via: 'loose' };
 }

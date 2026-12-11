@@ -127,11 +127,13 @@ export async function startIndexerEbookDownload(
   };
 
   // Use the download job (same as audiobooks)
-  await jobQueue.addDownloadJob(requestId, {
+  const book = {
     id: audiobook.id,
     title: audiobook.title,
     author: audiobook.author,
-  }, torrentForJob as any, ...(candidates.length ? [candidates] as const : [])); // Cast to any since ebook torrents don't have audiobook format field
+  };
+  if (candidates.length) await jobQueue.addDownloadJob(requestId, book, torrentForJob, candidates);
+  else await jobQueue.addDownloadJob(requestId, book, torrentForJob); // Cast to any since ebook torrents don't have audiobook format field
 
   logger.info(`Queued download job for request ${requestId}`);
 }

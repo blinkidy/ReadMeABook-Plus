@@ -47,7 +47,7 @@ export async function POST(
       const torrentCheck = await guardTorrentSelection(rawTorrent);
       if (!torrentCheck.ok) return rejectedSelectionResponse(torrentCheck.error);
       const torrent = torrentCheck.value;
-      const candidates = await guardFallbackTorrents(body?.candidates);
+      const candidates = body?.candidates ? await guardFallbackTorrents(body.candidates) : [];
 
       // A deleted request answers 404 for everyone
       const requestRecord = await prisma.request.findFirst({

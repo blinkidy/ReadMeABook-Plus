@@ -170,7 +170,7 @@ export async function isStaleStoredFolder(filePath: string | null): Promise<bool
 export async function assertSafeLibraryDelete(
   filePath: string,
   book: LibraryBook,
-  options: { evidence?: boolean } = {}
+  options: { evidence?: boolean; ebook?: boolean } = {}
 ): Promise<SafeLibraryDelete> {
   if (!filePath || !filePath.trim()) throw new UnsafeDeleteError(filePath, 'there is no stored folder');
 
@@ -180,7 +180,13 @@ export async function assertSafeLibraryDelete(
   } catch (error) {
     throw new UnsafeDeleteError(filePath, error instanceof Error ? error.message : String(error));
   }
-  const media = await canonicalize(roots.mediaDir);
+  const target = await canonicalize(filePath);
+  const ebookRoot = options.ebook && roots.bookOrbitIngestDir
+    ? await canonicalize(roots.bookOrbitIngestDir)
+    : null;
+  const media = ebookRoot && isStrictlyInside(target, ebookRoot)
+    ? ebookRoot
+    : await canonicalize(roots.mediaDir);
   const otherRoots = await Promise.all(
     [...roots.downloadRoots, ...(roots.otherRoots ?? [])].filter(Boolean).map(canonicalize)
   );
@@ -193,11 +199,10 @@ export async function assertSafeLibraryDelete(
     throw new UnsafeDeleteError(filePath, `it could not be checked (${error.code ?? 'error'})`);
   });
 
-  const target = await canonicalize(filePath);
   checkLocation(filePath, target, media, otherRoots, others, '');
   if (!entry) {
     // Already gone only if the library looks mounted; otherwise nothing is touched
-    const unmounted = await unmountedLibraryReason(roots.mediaDir, otherBooks);
+    const unmounted = await unmountedLibraryReason(media.path, otherBooks);
     if (unmounted) throw new UnsafeDeleteError(filePath, `the folder is missing and ${unmounted}`);
     return { deletePath: target.path, canonicalPath: target.path, exists: false, roots };
   }

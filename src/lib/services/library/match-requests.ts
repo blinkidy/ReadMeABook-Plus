@@ -137,7 +137,7 @@ async function matchByAsin(request: MatchableRequest, backendMode: string, keepI
     title: audiobook.title,
     author: audiobook.author,
     narrator: audiobook.narrator || undefined,
-  });
+  }, 'audiobook');
   if (!match) return null;
 
   const originalStatus = request.status;

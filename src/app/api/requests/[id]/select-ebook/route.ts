@@ -86,7 +86,7 @@ export async function POST(
       const ebookCheck = await guardEbookSelection(selectedEbook);
       if (!ebookCheck.ok) return selectionFailureResponse(ebookCheck);
       selectedEbook = ebookCheck.value;
-      const candidates = selectedEbook.source === 'prowlarr' ? await guardFallbackTorrents(body?.candidates) : [];
+      const candidates = selectedEbook.source === 'prowlarr' && body?.candidates ? await guardFallbackTorrents(body.candidates) : [];
 
       // The audiobook request the ebook belongs to. An ebook request created for a book
       // that was already in the library (no RMAB audiobook request) has none.

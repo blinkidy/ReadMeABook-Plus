@@ -88,12 +88,6 @@ export async function processOrganizeFiles(payload: OrganizeFilesPayload, run: I
     const requestType = request.type || 'audiobook'; // Default to audiobook for backward compatibility
     logger.info(`Request type: ${requestType}`);
 
-    // Branch based on request type
-    if (requestType === 'ebook') {
-      return await processEbookOrganization(payload, request, logger);
-    }
-
-    // Continue with audiobook organization flow
     // Update request status to processing (download is complete, now organizing),
     // unless the user cancelled or deleted it while this job waited in the queue, or
     // another import already delivered it (a second job for the same request, #629). A job that
@@ -124,6 +118,10 @@ export async function processOrganizeFiles(payload: OrganizeFilesPayload, run: I
       } catch (markError) {
         logger.warn(`Could not record in job ${jobId} that it claimed request ${requestId} (${markError instanceof Error ? markError.message : String(markError)}); if this run is cut short, its rerun will not import a request that has since become downloaded or available`);
       }
+    }
+
+    if (requestType === 'ebook') {
+      return await processEbookOrganization(payload, request, logger, run);
     }
 
     // Get audiobook details
@@ -707,7 +705,8 @@ export async function processOrganizeFiles(payload: OrganizeFilesPayload, run: I
 async function processEbookOrganization(
   payload: OrganizeFilesPayload,
   request: { id: string; userId: string; type: string; user: { plexUsername: string | null } },
-  logger: RMABLogger
+  logger: RMABLogger,
+  run: ImportRun
 ): Promise<any> {
   const { requestId, audiobookId, downloadPath, jobId, cleanupSource, selectedFiles, downloadHistoryId } = payload;
 
@@ -723,12 +722,6 @@ async function processEbookOrganization(
     }
     ebookSource = path.join(downloadPath, chosen);
     logger.info(`Importing the selected ebook file: ${chosen}`);
-  }
-
-  // Update request status to processing, unless it was cancelled or deleted meanwhile
-  if (!(await updateRequestUnlessStopped(requestId, { status: 'processing', progress: 100 }))) {
-    logger.info(`Request ${requestId} is cancelled or deleted, not importing`);
-    return { success: true, message: 'Request cancelled or deleted, not imported', requestId };
   }
 
   // Get book details (works for both audiobooks and ebooks)
@@ -981,18 +974,16 @@ async function processEbookOrganization(
     },
   });
 
-  // Update request to available. First-class ebook requests do not wait for
-  // Plex/ABS matching; the organized BookOrbit file is the availability signal.
-  await prisma.request.update({
-    where: { id: requestId },
-    data: {
-      status: 'available',
-      progress: 100,
-      errorMessage: ebookMessage,
-      completedAt: new Date(),
-      updatedAt: new Date(),
-    },
-  });
+  // BookOrbit organization is the terminal step for an EPUB request.
+  if (!(await updateRequestUnlessStopped(requestId, {
+    status: 'available',
+    progress: 100,
+    errorMessage: ebookMessage,
+    completedAt: new Date(),
+  }))) {
+    return { success: true, message: 'Request cancelled or deleted during import', requestId };
+  }
+  await recordDelivered(run, requestId, jobId, logger);
 
   // Apply post-import category to torrent client if configured
   await applyPostImportCategory(requestId, logger);
@@ -1015,7 +1006,7 @@ async function processEbookOrganization(
 
   // BookOrbit-only destinations are excluded from Audiobookshelf scans, while
   // EPUBs intentionally organized under the ABS media root remain eligible.
-  await scanLibraryAfterImport(result.targetPath, logger);
+  await scanLibraryAfterImport(result.targetPath, logger, 'ebook');
 
   const configService = getConfigService();
   // Remove a direct HTTP download file now that it is in the library

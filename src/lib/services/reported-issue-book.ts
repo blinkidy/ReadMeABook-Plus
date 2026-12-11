@@ -29,7 +29,7 @@ type Details = Omit<ReportMetadata, 'plexGuid'>;
  */
 export async function audiobookToReport(cardAsin: string, metadata?: ReportMetadata) {
   const { plexGuid, ...sent } = metadata ?? {};
-  const plexMatch = await findPlexMatch({ asin: cardAsin, title: sent.title || '', author: sent.author || '' });
+  const plexMatch = await findPlexMatch({ asin: cardAsin, title: sent.title || '', author: sent.author || '' }, 'audiobook');
   if (plexMatch) {
     const linked = await linkedBook(plexMatch.plexGuid);
     if (linked) {

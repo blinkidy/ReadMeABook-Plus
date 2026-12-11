@@ -31,6 +31,7 @@ vi.mock('@/lib/db', () => ({
 
 vi.mock('@/lib/utils/file-organizer', () => ({
   getFileOrganizer: () => organizerMock,
+  getEbookFileOrganizer: () => organizerMock,
 }));
 
 vi.mock('@/lib/services/library', () => ({

@@ -10,6 +10,7 @@ import { getDownloadClientManager } from '../services/download-client-manager.se
 import { ProwlarrService } from '../integrations/prowlarr.service';
 import { getProwlarrConnection } from '../integrations/prowlarr-connection';
 import { isMagnetUri, toConfiguredProwlarrUrl } from '../utils/prowlarr-url';
+import type { TorrentResult } from '../utils/ranking-algorithm';
 import { RMABLogger } from '../utils/logger';
 import { isTransientConnectionError } from '../utils/connection-errors';
 import { getRequestStopReason, markRequestFailedUnlessStopped, updateRequestUnlessStopped } from '../utils/request-stop-guard';
@@ -30,6 +31,15 @@ import {
 export type DownloadAttempt = BullAttempt;
 
 /** Closing notification when the grab of a chain's next release fails for good (#332) */
+const MAX_FALLBACK_SCORE_DROP = 10;
+const MAX_FALLBACK_CANDIDATES = 2;
+const MAX_GRAB_FAIL_BLOCKS = 6;
+
+function resultScore(result: TorrentResult): number {
+  const ranked = result as TorrentResult & { finalScore?: number; score?: number };
+  return ranked.finalScore ?? ranked.score ?? 0;
+}
+
 const CHAIN_GRAB_FAILED = 'Download failed: the next release could not be added to the download client';
 
 /**
@@ -74,7 +84,11 @@ export async function processDownloadTorrent(payload: DownloadTorrentPayload, at
   const isRetry = (attempt?.attemptsMade ?? 0) > 0;
 
   // A magnet must be one whitespace-free URI (clients split their URL lists on newlines)
-  const candidates = [torrent, ...(alternateTorrents ?? [])].filter((candidate) => {
+  const topScore = resultScore(torrent);
+  const closeResults = alternateTorrents.filter((candidate) =>
+    candidate && resultScore(candidate) >= topScore - MAX_FALLBACK_SCORE_DROP
+  ).slice(0, MAX_FALLBACK_CANDIDATES);
+  const candidates = [torrent, ...closeResults].filter((candidate) => {
     if (!candidate) return false;
     const malformed = /^magnet:/i.test(candidate.downloadUrl ?? '') && !isMagnetUri(candidate.downloadUrl);
     if (malformed) {
@@ -102,7 +116,7 @@ export async function processDownloadTorrent(payload: DownloadTorrentPayload, at
 
     const request = await prisma.request.findUnique({
       where: { id: requestId },
-      select: { type: true, user: { select: { plexUsername: true } } },
+      select: { type: true, audiobook: { select: { audibleAsin: true } }, user: { select: { plexUsername: true } } },
     });
 
     const config = await getConfigService();
@@ -197,9 +211,35 @@ export async function processDownloadTorrent(payload: DownloadTorrentPayload, at
         // The answering host goes to the job log only, never to the request's message
         logger.warn(grabFailureLogLine(error, prowlarr.serverType), { indexer: candidate.indexer, candidate: candidateIndex + 1 });
 
-        if (!isRetryableDownloadSourceError(error)) {
+        const missingRelease = error.status === 404 || error.status === 410;
+        if (missingRelease && !payload.torrentFile) {
+          await addAutoBlock({
+            requestId,
+            releaseName: candidate.title,
+            releaseHash: candidate.infoHash ?? null,
+            indexerName: candidate.indexer,
+            indexerId: candidate.indexerId,
+            source: 'grab_fail',
+            reason: 'Indexer could not serve the release',
+            reasonDetail: contextualError.message,
+            jobId,
+          });
+          if (hasNextCandidate) continue;
+          if (lastRetryableError) throw lastRetryableError;
+
+          const blocked = await prisma.blockedRelease.count({ where: { requestId, source: 'grab_fail' } });
+          if (request && blocked > 0 && blocked <= MAX_GRAB_FAIL_BLOCKS
+            && await updateRequestUnlessStopped(requestId, { status: 'pending', progress: 0, errorMessage: null }, { onlyIn: ['downloading'] })) {
+            const searchPayload = { ...audiobook, asin: request.audiobook?.audibleAsin || undefined };
+            const queue = getJobQueueService();
+            if (request.type === 'ebook') await queue.addSearchEbookJob(requestId, searchPayload);
+            else await queue.addSearchJob(requestId, searchPayload);
+            return { success: false, requeued: true, message: 'Queued a fresh search after a missing release', requestId };
+          }
           throw contextualError;
         }
+
+        if (!isRetryableDownloadSourceError(error)) throw contextualError;
 
         lastRetryableError = contextualError;
 

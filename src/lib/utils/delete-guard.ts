@@ -23,6 +23,8 @@ export interface DeleteGuardContext {
   downloadRoots: string[];
   /** Other protected roots (e.g. /bookdrop). */
   otherRoots?: string[];
+  /** Separate media mounts, which may never be cleared during download-source cleanup. */
+  additionalMediaRoots?: string[];
   /**
    * Allow deleting inside the media library outside any download root.
    * Only manual-import source cleanup sets this (moving a book out of another
@@ -156,6 +158,7 @@ export async function assertSafeToDelete(candidate: string, ctx: DeleteGuardCont
   const target = ctx.targetPath ? await canonicalize(ctx.targetPath) : undefined;
   const media = await canonicalize(ctx.mediaDir);
   const downloads = await Promise.all(ctx.downloadRoots.filter(Boolean).map(canonicalize));
+  const additionalMedia = await Promise.all((ctx.additionalMediaRoots ?? []).map(canonicalize));
   const others = await Promise.all((ctx.otherRoots || []).filter(Boolean).map(canonicalize));
 
   const checkRules = (c: CanonicalPath, what: string) => {
@@ -172,6 +175,10 @@ export async function assertSafeToDelete(candidate: string, ctx: DeleteGuardCont
     for (const root of [media, ...downloads, ...others]) {
       if (isSameEntry(c, root)) throw refuse(`it is a configured root (${root.path})`);
       if (isStrictlyInside(root, c)) throw refuse(`it contains a configured root (${root.path})`);
+    }
+
+    if (additionalMedia.some((root) => isStrictlyInside(c, root))) {
+      throw refuse('it is inside a BookOrbit media root');
     }
 
     // Rule c: media library

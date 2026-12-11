@@ -203,13 +203,8 @@ describe('createRequestForUser — ignore list', () => {
     });
 
     expect(result.success).toBe(true);
-    expect(prismaMock.plexLibrary.findFirst).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({
-          plexLibraryId: { not: 'bookorbit' },
-        }),
-      })
-    );
+    const { findPlexMatch } = await import('@/lib/utils/audiobook-matcher');
+    expect(findPlexMatch).toHaveBeenCalledWith(expect.objectContaining({ asin: TEST_AUDIOBOOK.asin }), 'audiobook');
   });
 
   it('creates first-class EPUB requests without blocking on audiobook library availability', async () => {

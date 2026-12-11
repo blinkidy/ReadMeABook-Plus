@@ -62,7 +62,7 @@ export async function POST(request: NextRequest) {
       const torrentCheck = await guardTorrentSelection(pickedTorrent);
       if (!torrentCheck.ok) return rejectedSelectionResponse(torrentCheck.error);
       const torrent = torrentCheck.value;
-      const candidates = await guardFallbackTorrents(body?.candidates);
+      const candidates = body?.candidates ? await guardFallbackTorrents(body.candidates) : [];
 
       // First check (any user): a request for this book that is already in the library,
       // being downloaded or imported, or awaiting approval. Covers the gap between files
@@ -102,7 +102,7 @@ export async function POST(request: NextRequest) {
         title: audiobook.title,
         author: audiobook.author,
         narrator: audiobook.narrator,
-      });
+      }, 'audiobook');
 
       if (plexMatch) {
         return NextResponse.json(

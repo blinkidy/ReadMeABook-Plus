@@ -332,8 +332,8 @@ describe('processDownloadTorrent', () => {
 
     it('falls back to a close-scoring candidate when the top result fails for a non-transient reason', async () => {
       const addDownload = vi.fn()
-        .mockRejectedValueOnce(new Error('Failed to download torrent: HTTP 501'))
-        .mockResolvedValueOnce('hash-alt');
+        .mockRejectedValueOnce(new DownloadSourceError('Failed to download torrent: HTTP 404', 404, 'https://indexer.example/release'))
+        .mockResolvedValueOnce({ id: 'hash-alt', alreadyInClient: false });
       mockQbtClient(addDownload);
       prismaMock.request.update.mockResolvedValue({ type: 'audiobook', user: { plexUsername: 'testuser' } });
       prismaMock.downloadHistory.create.mockResolvedValue({ id: 'dh-alt' });
@@ -345,13 +345,14 @@ describe('processDownloadTorrent', () => {
       expect(addDownload).toHaveBeenCalledTimes(2);
       // The successful attempt used the close candidate's download URL
       expect(addDownload).toHaveBeenLastCalledWith('magnet:?xt=urn:btih:def', expect.anything());
-      expect(prismaMock.request.update).not.toHaveBeenCalledWith(
+      expect(prismaMock.request.updateMany).not.toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ status: 'failed' }) })
       );
     });
 
     it('does not fall back to a candidate scored far below the original pick', async () => {
-      const addDownload = vi.fn().mockRejectedValue(new Error('Failed to download torrent: HTTP 501'));
+      prismaMock.blockedRelease.count.mockResolvedValue(7);
+      const addDownload = vi.fn().mockRejectedValue(new DownloadSourceError('Failed to download torrent: HTTP 404', 404, 'https://indexer.example/release'));
       mockQbtClient(addDownload);
       prismaMock.request.update.mockResolvedValue({ type: 'audiobook', user: { plexUsername: 'testuser' } });
 
@@ -362,17 +363,17 @@ describe('processDownloadTorrent', () => {
       };
 
       const { processDownloadTorrent } = await import('@/lib/processors/download-torrent.processor');
-      await expect(processDownloadTorrent(payloadOnlyFarCandidate)).rejects.toThrow('HTTP 501');
+      await expect(processDownloadTorrent(payloadOnlyFarCandidate)).rejects.toThrow('HTTP 404');
 
       // Only the original result was attempted — the poor-scoring candidate was skipped
       expect(addDownload).toHaveBeenCalledTimes(1);
-      expect(prismaMock.request.update).toHaveBeenCalledWith(
+      expect(prismaMock.request.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ status: 'failed' }) })
       );
     });
 
     it('blocks failing releases and queues a fresh ebook search when all attempts fail', async () => {
-      const addDownload = vi.fn().mockRejectedValue(new Error('Failed to download torrent: HTTP 500'));
+      const addDownload = vi.fn().mockRejectedValue(new DownloadSourceError('Failed to download torrent: HTTP 404', 404, 'https://indexer.example/release'));
       mockQbtClient(addDownload);
       prismaMock.request.update.mockResolvedValue({ type: 'ebook', user: { plexUsername: 'testuser' } });
       prismaMock.blockedRelease.upsert.mockResolvedValue({ createdAt: new Date() });
@@ -395,26 +396,26 @@ describe('processDownloadTorrent', () => {
           create: expect.objectContaining({
             source: 'grab_fail',
             indexerId: 1,
-            reasonDetail: expect.stringContaining('HTTP 500'),
+            reasonDetail: expect.stringContaining('HTTP 404'),
           }),
         })
       );
       // Request went back to pending and a fresh ebook search was queued
-      expect(prismaMock.request.update).toHaveBeenCalledWith(
+      expect(prismaMock.request.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ status: 'pending' }) })
       );
       expect(jobQueueMock.addSearchEbookJob).toHaveBeenCalledWith(
         'req-1',
         expect.objectContaining({ asin: 'ASIN-1' })
       );
-      expect(prismaMock.request.update).not.toHaveBeenCalledWith(
+      expect(prismaMock.request.updateMany).not.toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ status: 'failed' }) })
       );
       expect(result.requeued).toBe(true);
     });
 
     it('queues an audiobook search for audiobook requests after grab failure', async () => {
-      const addDownload = vi.fn().mockRejectedValue(new Error('Failed to download torrent: HTTP 500'));
+      const addDownload = vi.fn().mockRejectedValue(new DownloadSourceError('Failed to download torrent: HTTP 404', 404, 'https://indexer.example/release'));
       mockQbtClient(addDownload);
       prismaMock.request.update.mockResolvedValue({ type: 'audiobook', user: { plexUsername: 'testuser' } });
       prismaMock.blockedRelease.upsert.mockResolvedValue({ createdAt: new Date() });
@@ -437,18 +438,18 @@ describe('processDownloadTorrent', () => {
     });
 
     it('fails the request for real once the grab-fail re-search budget is exhausted', async () => {
-      const addDownload = vi.fn().mockRejectedValue(new Error('Failed to download torrent: HTTP 500'));
+      const addDownload = vi.fn().mockRejectedValue(new DownloadSourceError('Failed to download torrent: HTTP 404', 404, 'https://indexer.example/release'));
       mockQbtClient(addDownload);
       prismaMock.request.update.mockResolvedValue({ type: 'ebook', user: { plexUsername: 'testuser' } });
       prismaMock.blockedRelease.upsert.mockResolvedValue({ createdAt: new Date() });
       prismaMock.blockedRelease.count.mockResolvedValue(7); // over MAX_GRAB_FAIL_BLOCKS
 
       const { processDownloadTorrent } = await import('@/lib/processors/download-torrent.processor');
-      await expect(processDownloadTorrent(payloadWithCandidates)).rejects.toThrow('HTTP 500');
+      await expect(processDownloadTorrent(payloadWithCandidates)).rejects.toThrow('HTTP 404');
 
       expect(jobQueueMock.addSearchEbookJob).not.toHaveBeenCalled();
       expect(jobQueueMock.addSearchJob).not.toHaveBeenCalled();
-      expect(prismaMock.request.update).toHaveBeenCalledWith(
+      expect(prismaMock.request.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ status: 'failed' }) })
       );
     });
@@ -464,7 +465,7 @@ describe('processDownloadTorrent', () => {
 
       // Bails immediately on the first transient error, no fallback attempts
       expect(addDownload).toHaveBeenCalledTimes(1);
-      expect(prismaMock.request.update).not.toHaveBeenCalledWith(
+      expect(prismaMock.request.updateMany).not.toHaveBeenCalledWith(
         expect.objectContaining({ data: expect.objectContaining({ status: 'failed' }) })
       );
     });

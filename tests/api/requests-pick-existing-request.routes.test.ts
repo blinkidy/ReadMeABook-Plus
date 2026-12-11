@@ -130,7 +130,7 @@ describe('pick applied to an existing request', () => {
         data: expect.objectContaining({ status: 'searching' }),
       }));
       expect(prismaMock.request.create).not.toHaveBeenCalled();
-      expect(ebookSelectionMock.startIndexerEbookDownload).toHaveBeenCalledWith('ebook-1', BOOK, EBOOK_PICK, jobQueueMock);
+      expect(ebookSelectionMock.startIndexerEbookDownload).toHaveBeenCalledWith('ebook-1', BOOK, EBOOK_PICK, jobQueueMock, []);
     });
 
     it('another user\'s pick is refused with 403 and changes nothing', async () => {
@@ -164,7 +164,7 @@ describe('pick applied to an existing request', () => {
       expect(result.status).toBe(200);
       expect(result.body.requestId).toBe('ebook-orphan');
       expect(prismaMock.request.create).not.toHaveBeenCalled();
-      expect(ebookSelectionMock.startIndexerEbookDownload).toHaveBeenCalledWith('ebook-orphan', BOOK, EBOOK_PICK, jobQueueMock);
+      expect(ebookSelectionMock.startIndexerEbookDownload).toHaveBeenCalledWith('ebook-orphan', BOOK, EBOOK_PICK, jobQueueMock, []);
     });
 
     it('unknown request → 404', async () => {
@@ -201,7 +201,7 @@ describe('pick applied to an existing request', () => {
 
       expect(result.status).toBe(200);
       expect(result.body.requestId).toBe('ebook-1');
-      expect(ebookSelectionMock.startIndexerEbookDownload).toHaveBeenCalledWith('ebook-1', BOOK, EBOOK_PICK, jobQueueMock);
+      expect(ebookSelectionMock.startIndexerEbookDownload).toHaveBeenCalledWith('ebook-1', BOOK, EBOOK_PICK, jobQueueMock, []);
     });
   });
 

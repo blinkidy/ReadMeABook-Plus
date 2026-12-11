@@ -39,7 +39,7 @@ vi.mock('adm-zip', async (importOriginal) => {
 });
 
 vi.mock('@/lib/db', () => ({ prisma: prismaMock }));
-vi.mock('@/lib/utils/file-organizer', () => ({ getFileOrganizer: () => organizerMock }));
+vi.mock('@/lib/utils/file-organizer', () => ({ getFileOrganizer: () => organizerMock, getEbookFileOrganizer: () => organizerMock }));
 vi.mock('@/lib/services/library', () => ({ getLibraryService: () => ({ triggerLibraryScan: vi.fn() }) }));
 vi.mock('@/lib/services/config.service', () => ({ getConfigService: () => configMock }));
 vi.mock('@/lib/services/job-queue.service', () => ({ getJobQueueService: () => jobQueueMock }));
@@ -109,9 +109,9 @@ async function runOrganize(payload: Record<string, unknown>) {
 }
 
 function requestUpdateData() {
-  return prismaMock.request.update.mock.calls
+  return [...prismaMock.request.update.mock.calls, ...prismaMock.request.updateMany.mock.calls]
     .map((call: Array<{ data?: Record<string, unknown> }>) => call[0]?.data ?? {})
-    .find((data: Record<string, unknown>) => data.status === 'downloaded');
+    .find((data: Record<string, unknown>) => data.status === 'downloaded' || data.status === 'available');
 }
 
 describe('verified-import cleanup', () => {
@@ -324,7 +324,7 @@ describe('verified-import cleanup', () => {
       expect(fs.existsSync(imported)).toBe(true);
       expect(fs.existsSync(other)).toBe(true);
       expect(postProcess).not.toHaveBeenCalled();
-      expect(requestUpdateData()).toMatchObject({ status: 'downloaded', errorMessage: 'download kept: it holds several ebook files and only one was imported; remove it from the download client once you no longer need the others' });
+      expect(requestUpdateData()).toMatchObject({ status: 'available', errorMessage: 'download kept: it holds several ebook files and only one was imported; remove it from the download client once you no longer need the others' });
     });
 
     it('says why a release with several ebook formats is kept', async () => {
@@ -339,7 +339,7 @@ describe('verified-import cleanup', () => {
 
       await runOrganize({ downloadPath: download, downloadHistoryId: 'dh-1' });
 
-      expect(requestUpdateData()).toMatchObject({ status: 'downloaded', errorMessage: 'download kept: it holds several ebook formats and only one was imported; remove it from the download client once you no longer need the others' });
+      expect(requestUpdateData()).toMatchObject({ status: 'available', errorMessage: 'download kept: it holds several ebook formats and only one was imported; remove it from the download client once you no longer need the others' });
       expect(fs.existsSync(pdf)).toBe(true);
     });
 
@@ -356,7 +356,7 @@ describe('verified-import cleanup', () => {
 
       await runOrganize({ downloadPath: download, downloadHistoryId: 'dh-1' });
 
-      expect(requestUpdateData()).toMatchObject({ status: 'downloaded', errorMessage: null });
+      expect(requestUpdateData()).toMatchObject({ status: 'available', errorMessage: null });
     });
 
     it('clears a stale request message on a complete ebook import', async () => {
@@ -370,7 +370,7 @@ describe('verified-import cleanup', () => {
 
       await runOrganize({ downloadPath: download, downloadHistoryId: 'dh-1' });
 
-      expect(requestUpdateData()).toMatchObject({ status: 'downloaded', errorMessage: null });
+      expect(requestUpdateData()).toMatchObject({ status: 'available', errorMessage: null });
     });
 
     it('an ebook already in the library with different content is downloaded with a message, source kept', async () => {
@@ -384,7 +384,7 @@ describe('verified-import cleanup', () => {
 
       await runOrganize({ downloadPath: download, downloadHistoryId: 'dh-1' });
 
-      expect(requestUpdateData()).toMatchObject({ status: 'downloaded', errorMessage: 'already in the library with different content; source kept' });
+      expect(requestUpdateData()).toMatchObject({ status: 'available', errorMessage: 'already in the library with different content; source kept' });
       expect(fs.existsSync(imported)).toBe(true);
     });
 
@@ -428,7 +428,7 @@ describe('verified-import cleanup', () => {
         const imported = organizerMock.organizeEbook.mock.calls[0][0] as string;
         expect(imported).not.toBe(original);
         expect(imported).toContain(`${path.sep}kindle-fix-`);
-        expect(requestUpdateData()).toMatchObject({ status: 'downloaded', errorMessage: null });
+        expect(requestUpdateData()).toMatchObject({ status: 'available', errorMessage: null });
       });
 
       it('imports the original when the fixed copy fails its read-back check, and says so', async () => {
@@ -440,7 +440,7 @@ describe('verified-import cleanup', () => {
         expect(organizerMock.organizeEbook.mock.calls[0][0]).toBe(download);
         expect(fs.readdirSync(tempDir).filter((n) => n.startsWith('kindle-fix-'))).toEqual([]);
         expect(requestUpdateData()).toMatchObject({
-          status: 'downloaded',
+          status: 'available',
           errorMessage: 'Kindle fix could not be verified; original imported',
         });
       });

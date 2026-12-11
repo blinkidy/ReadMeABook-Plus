@@ -24,7 +24,7 @@ import { EyeSlashIcon as EyeSlashSolidIcon } from '@heroicons/react/24/solid';
 import { fetchWithAuth } from '@/lib/utils/api';
 import { useIsIgnored, useToggleIgnore } from '@/lib/hooks/useIgnoredAudiobooks';
 import { useIsClamped } from '@/lib/hooks/useIsClamped';
-import { ADVANCEABLE_FROM_INTERACTIVE_SEARCH, bookDisplayState } from '@/lib/constants/request-statuses';
+import { ADVANCEABLE_FROM_INTERACTIVE_SEARCH, EBOOK_ADVANCEABLE_FROM_INTERACTIVE_SEARCH, bookDisplayState } from '@/lib/constants/request-statuses';
 import { statusLabel } from '@/components/requests/StatusBadge';
 import { ExplicitCheckbox } from '@/components/requests/ExplicitCheckbox';
 import { useExplicitMarkEnabled, useSetExplicit } from '@/lib/hooks/useExplicitMark';
@@ -376,9 +376,14 @@ export function AudiobookDetailsModal({
   const bothFormatsAvailable = audiobookAvailable && ebookAvailable;
   const hasEbookInProgress = !!ebookStatus?.hasActiveEbookRequest && !ebookAvailable;
   const canRequestAudiobook = !audiobookAvailable && status.canRequest;
-  const canSearchAudiobook = !audiobookAvailable && !accessRequest;
+  const isEbookRequest = requestType === 'ebook';
+  const canSearchAudiobook = !isEbookRequest && !audiobookAvailable && !accessRequest;
   const canRequestEbook = !ebookAvailable && !!ebookStatus?.ebookSourcesEnabled && !ebookStatus?.hasActiveEbookRequest;
-  const canSearchEbook = canRequestEbook && audiobookAvailable;
+  const canSearchEbook = !accessRequest && (isEbookRequest || (canRequestEbook && audiobookAvailable));
+  const advanceEbookRequestId = isEbookRequest && requestId && user
+    && (requestedByUserId === user.id || user.role === 'admin')
+    && (EBOOK_ADVANCEABLE_FROM_INTERACTIVE_SEARCH as readonly string[]).includes(effectiveStatus ?? '')
+    ? requestId : undefined;
   const requestableFormats = useMemo<RequestFormat[]>(() => [
     ...(canRequestAudiobook ? ['audiobook' as const] : []),
     ...(canRequestEbook ? ['epub' as const] : []),
@@ -396,7 +401,6 @@ export function AudiobookDetailsModal({
   const advanceRequestId = shouldAdvance
     ? ebookStatus?.existingAudiobookRequestId ?? undefined
     : undefined;
-  const isEbookRequest = requestType === 'ebook';
   const showExplicit = explicitMarkOn && !!user && canRequestAudiobook && requestFormat !== 'epub' && !isEbookRequest;
   const sendExplicit = showExplicit && explicit;
   // Advancing sends no mark (select-torrent): a new tick is saved on the request when the pick is
@@ -443,13 +447,13 @@ export function AudiobookDetailsModal({
 
     try {
       if (requestFormat === 'both') {
-        await createRequest(audiobook, { mediaType: 'audiobook', explicit: sendExplicit });
+        await createRequest(audiobook, { mediaType: 'audiobook', ...(sendExplicit && { explicit: true }) });
         await createRequest(audiobook, { mediaType: 'epub' });
         setLocalRequestStatus('pending');
         onStatusChange?.('pending');
         revalidateEbookStatus();
       } else {
-        await createRequest(audiobook, { mediaType: requestFormat, explicit: sendExplicit });
+        await createRequest(audiobook, { mediaType: requestFormat, ...(sendExplicit && { explicit: true }) });
       }
 
       if (requestFormat === 'audiobook') {
@@ -820,7 +824,7 @@ export function AudiobookDetailsModal({
               )}
 
               {/* Description */}
-              {shown.description && (
+              {shown.description?.trim() && (
                 <div className="mt-6 pt-6 border-t border-gray-200 dark:border-gray-700/50">
                   <h3 className="text-sm font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-3">
                     Summary
@@ -831,7 +835,7 @@ export function AudiobookDetailsModal({
                       !descriptionExpanded ? 'line-clamp-4' : ''
                     }`}
                   >
-                    {shown.description}
+                    {shown.description?.trim()}
                   </p>
                   {(isDescriptionClamped || descriptionExpanded) && (
                     <button
@@ -1184,6 +1188,15 @@ export function AudiobookDetailsModal({
               </div>
             </div>
 
+            {canSearchEbook && isEbookRequest && user && user.role !== 'admin' && user.permissions?.interactiveSearch !== false && (
+              <button
+                type="button"
+                onClick={() => setShowInteractiveSearchEbook(true)}
+                className="rounded-lg bg-orange-100 px-4 py-2 text-sm font-medium text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
+              >
+                Search Ebook Sources
+              </button>
+            )}
             {user?.role === 'admin' && showAdminTools && (
               <div id="audiobook-admin-tools" className="mt-1 rounded-2xl border border-gray-200 bg-gray-50/80 p-3 dark:border-gray-700 dark:bg-gray-800/60">
                 <p className="mb-3 text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Admin tools</p>
@@ -1302,7 +1315,7 @@ export function AudiobookDetailsModal({
               revalidateEbookStatus();
               showNotification(outcome?.needsApproval ? 'Ebook request submitted for approval!' : 'Ebook download started!');
             }}
-            requestId={isEbookRequest ? advanceRequestId : undefined}
+            requestId={advanceEbookRequestId}
             asin={asin}
             audiobook={{
               title: audiobook.title,
