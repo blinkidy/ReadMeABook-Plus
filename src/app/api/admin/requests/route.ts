@@ -8,15 +8,43 @@ import { requireAuth, requireAdmin, AuthenticatedRequest } from '@/lib/middlewar
 import { prisma } from '@/lib/db';
 import { RMABLogger } from '@/lib/utils/logger';
 import { Prisma } from '@/generated/prisma';
+import { loadLinkedRows, withLibraryDisplay } from '@/lib/services/library/library-display';
+import { getConfigService } from '@/lib/services/config.service';
+import { BEING_IMPORTED_WHERE, deleteTouchesLibrary } from '@/lib/utils/delete-touches-library';
 
 const logger = RMABLogger.create('API.Admin.Requests');
 
 const VALID_SORT_FIELDS = ['createdAt', 'completedAt', 'title', 'user', 'status'] as const;
 const VALID_SORT_ORDERS = ['asc', 'desc'] as const;
 const VALID_PAGE_SIZES = [10, 25, 50, 100] as const;
+const VALID_TYPES = ['audiobook', 'ebook'] as const;
 
 type SortField = (typeof VALID_SORT_FIELDS)[number];
 type SortOrder = (typeof VALID_SORT_ORDERS)[number];
+type RequestType = (typeof VALID_TYPES)[number];
+
+/**
+ * Audiobookshelf only (#325a): ids of the library items followed by an available audiobook request
+ * whose title or author matches. Plex mode never follows, so no query runs there.
+ */
+async function followedItemsMatching(text: Prisma.StringFilter): Promise<string[]> {
+  if ((await getConfigService().getBackendMode()) !== 'audiobookshelf') return [];
+  const followed = await prisma.audiobook.findMany({
+    where: {
+      libraryAsin: { not: null },
+      absItemId: { not: null },
+      requests: { some: { type: 'audiobook', status: 'available', deletedAt: null } },
+    },
+    select: { absItemId: true },
+  });
+  if (followed.length === 0) return [];
+  const rows = await prisma.plexLibrary.findMany({
+    where: { plexGuid: { in: followed.map((b) => b.absItemId!) }, OR: [{ title: text }, { author: text }] },
+    select: { plexGuid: true },
+    orderBy: { plexGuid: 'asc' },
+  });
+  return rows.map((r) => r.plexGuid);
+}
 
 export async function GET(request: NextRequest) {
   return requireAuth(request, async (req: AuthenticatedRequest) => {
@@ -32,6 +60,11 @@ export async function GET(request: NextRequest) {
           : 25;
         const search = searchParams.get('search')?.trim() || '';
         const status = searchParams.get('status') || '';
+        const typeParam = searchParams.get('type') || '';
+        // Allowlisted: 'all', missing or unknown values mean no type filter
+        const type: RequestType | null = VALID_TYPES.includes(typeParam as RequestType)
+          ? (typeParam as RequestType)
+          : null;
         const userId = searchParams.get('userId') || '';
         const sortByParam = searchParams.get('sortBy') || 'createdAt';
         const sortBy: SortField = VALID_SORT_FIELDS.includes(sortByParam as SortField)
@@ -52,19 +85,27 @@ export async function GET(request: NextRequest) {
           where.status = status;
         }
 
+        // Filter by request type
+        if (type) {
+          where.type = type;
+        }
+
         // Filter by user
         if (userId) {
           where.userId = userId;
         }
 
-        // Search by title or author
+        // Search by title or author: the requested ones, or (a followed audiobook request, #325a)
+        // the linked library item's. The title sort stays on the requested title.
         if (search) {
-          where.audiobook = {
-            OR: [
-              { title: { contains: search, mode: 'insensitive' } },
-              { author: { contains: search, mode: 'insensitive' } },
-            ],
-          };
+          const text = { contains: search, mode: 'insensitive' as const };
+          const requested: Prisma.RequestWhereInput = { audiobook: { OR: [{ title: text }, { author: text }] } };
+          const items = await followedItemsMatching(text);
+          where.OR = items.length === 0 ? [requested] : [requested, {
+            type: 'audiobook',
+            status: 'available',
+            audiobook: { libraryAsin: { not: null }, absItemId: { in: items } },
+          }];
         }
 
         // Build orderBy clause
@@ -102,6 +143,12 @@ export async function GET(request: NextRequest) {
                 title: true,
                 author: true,
                 audibleAsin: true,
+                absItemId: true,
+                libraryAsin: true,
+                // Read only for the derived inLibrary flag, never returned
+                filePath: true,
+                plexGuid: true,
+                requests: { where: BEING_IMPORTED_WHERE, select: { id: true }, take: 1 },
               },
             },
             user: {
@@ -117,6 +164,7 @@ export async function GET(request: NextRequest) {
               select: {
                 torrentUrl: true,
               },
+              orderBy: { createdAt: 'desc' }, // the newest selected row (#332)
               take: 1,
             },
             _count: {
@@ -125,29 +173,44 @@ export async function GET(request: NextRequest) {
               },
             },
           },
+          omit: { accessRequest: false }, // #624: sent only when true
           orderBy,
           skip: (page - 1) * pageSize,
           take: pageSize,
         });
 
-        // Format response
-        const formatted = requests.map((request) => ({
-          requestId: request.id,
-          title: request.audiobook.title,
-          author: request.audiobook.author,
-          asin: request.audiobook.audibleAsin || null,
-          status: request.status,
-          type: request.type || 'audiobook', // Include request type for UI display
-          userId: request.user.id,
-          user: request.user.plexUsername,
-          createdAt: request.createdAt,
-          completedAt: request.completedAt,
-          errorMessage: request.errorMessage,
-          torrentUrl: request.downloadHistory[0]?.torrentUrl || null,
-          downloadAttempts: request.downloadAttempts,
-          customSearchTerms: request.customSearchTerms || null,
-          blockedCount: request._count?.blockedReleases ?? 0,
-        }));
+        // Format response. `title`/`author`/`asin` stay the requested ones (every row action and
+        // View details use them); `displayTitle`/`displayAuthor` follow the library (#325a) and
+        // `libraryAsin` is the effective library ASIN.
+        const rows = await loadLinkedRows(requests);
+        const formatted = requests.map((request) => {
+          const shown = withLibraryDisplay(request.audiobook, rows, request);
+          return {
+            requestId: request.id,
+            title: request.audiobook.title,
+            author: request.audiobook.author,
+            displayTitle: shown.title,
+            displayAuthor: shown.author,
+            asin: request.audiobook.audibleAsin || null,
+            libraryAsin: shown.libraryAsin,
+            status: request.status,
+            progress: request.progress, // processing: under 100 only while chapters merge (#216)
+            type: request.type || 'audiobook', // Include request type for UI display
+            userId: request.user.id,
+            user: request.user.plexUsername,
+            createdAt: request.createdAt,
+            completedAt: request.completedAt,
+            errorMessage: request.errorMessage,
+            torrentUrl: request.downloadHistory[0]?.torrentUrl || null,
+            downloadAttempts: request.downloadAttempts,
+            customSearchTerms: request.customSearchTerms || null,
+            blockedCount: request._count?.blockedReleases ?? 0,
+            explicit: request.explicit === true, // #542
+            ...(request.accessRequest && { accessRequest: true }), // #624
+            // Bulk delete leaves these alone (#212); derived, so stored paths never leave the server
+            inLibrary: deleteTouchesLibrary(request, (request.audiobook.requests?.length ?? 0) > 0),
+          };
+        });
 
         return NextResponse.json({
           requests: formatted,

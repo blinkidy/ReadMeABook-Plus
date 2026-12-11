@@ -8,16 +8,59 @@ import { prisma } from '@/lib/db';
 import bcrypt from 'bcrypt';
 import { generateAccessToken, generateRefreshToken } from '@/lib/utils/jwt';
 import { getEncryptionService } from '@/lib/services/encryption.service';
+import { serializeDownloadClients } from '@/lib/services/download-client-storage';
 import { getPlexService } from '@/lib/integrations/plex.service';
 import { getClientDisplayName } from '@/lib/interfaces/download-client.interface';
 import { requireSetupIncomplete } from '@/lib/middleware/auth';
+import { getSchedulerService } from '@/lib/services/scheduler.service';
 import { RMABLogger } from '@/lib/utils/logger';
+import { toSavedIndexerConfig, type IndexerConfigInput } from '@/lib/utils/indexer-config';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { indexerUrlProblem } from '@/lib/utils/prowlarr-url';
+import { saveSetupIndexerServer } from '@/lib/integrations/indexer-server-config';
+import { detectIndexerServer } from '@/lib/integrations/indexer-server-detect';
+import { DOWNLOAD_CLIENT_TIMEOUT } from '@/lib/constants/download-timeouts';
+import { resolveSetupCategories, withSetupCategory } from '@/lib/services/setup-download-categories';
 
 const logger = RMABLogger.create('API.Setup.Complete');
+
+// Jobs created disabled at startup and turned on by setup
+const AUTO_JOB_TYPES = ['plex_library_scan', 'audible_refresh'];
+
+/**
+ * The scheduler registers repeating schedules only for jobs enabled when it starts, so
+ * schedule the auto jobs now through the same call the admin jobs page uses. Re-enabling
+ * replaces the job's repeatable under the same key, so repeats and app starts add no copy.
+ * Never fails setup.
+ */
+async function scheduleAutoJobs(): Promise<void> {
+  let jobs: { id: string; name: string }[] = [];
+  try {
+    jobs = await prisma.scheduledJob.findMany({
+      where: { type: { in: AUTO_JOB_TYPES }, enabled: true },
+      select: { id: true, name: true },
+    });
+  } catch (error) {
+    logger.warn('Could not load the auto jobs to schedule them; a restart schedules them', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  for (const job of jobs) {
+    try {
+      await getSchedulerService().enableJob(job.id);
+    } catch (error) {
+      logger.warn(`Could not schedule job "${job.name}"; a restart schedules it`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
 
 export async function POST(request: NextRequest) {
   return requireSetupIncomplete(request, async (req) => {
   try {
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) return bodyResult.response;
     const {
       backendMode,
       audibleRegion,
@@ -31,7 +74,7 @@ export async function POST(request: NextRequest) {
       downloadClient,
       paths,
       bookdate,
-    } = await req.json();
+    } = bodyResult.data;
 
     // Validate backend mode
     if (!backendMode || !['plex', 'audiobookshelf'].includes(backendMode)) {
@@ -92,6 +135,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const prowlarrUrlProblem = typeof prowlarr.url === 'string' && typeof prowlarr.api_key === 'string'
+      ? indexerUrlProblem(prowlarr.url)
+      : 'Prowlarr URL and API key must be text';
+    if (prowlarrUrlProblem) {
+      return NextResponse.json({ success: false, error: prowlarrUrlProblem }, { status: 400 });
+    }
+
     // Validate download client(s)
     if (!downloadClient) {
       return NextResponse.json(
@@ -125,6 +175,24 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         );
       }
+    }
+
+    // Category ownership, decided here before anything is written (a sent ownedCategory or
+    // display-only categoryInClient is ignored)
+    const categoryChoices = await resolveSetupCategories(clients);
+    if (!categoryChoices.ok) {
+      return NextResponse.json({ success: false, error: categoryChoices.error }, { status: 400 });
+    }
+
+    // Indexer server type, before anything is written: no answer means no save. An answer that
+    // confirms no type saves as Prowlarr with the unconfirmed marker, so the next admin save probes
+    // again. Prowlarr's list gets the client's usual time, as the wizard's Test gave it.
+    const indexerServer = await detectIndexerServer(prowlarr.url, prowlarr.api_key, { prowlarrTimeout: DOWNLOAD_CLIENT_TIMEOUT });
+    if (!indexerServer.answered) {
+      return NextResponse.json(
+        { success: false, error: 'The indexer server did not answer. Check that it is running, then try again.' },
+        { status: 502 }
+      );
     }
 
     // Create admin user (for Plex mode or ABS + Manual auth)
@@ -373,24 +441,13 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Prowlarr configuration
-    await prisma.configuration.upsert({
-      where: { key: 'prowlarr_url' },
-      update: { value: prowlarr.url },
-      create: { key: 'prowlarr_url', value: prowlarr.url },
-    });
-
-    const encryptedProwlarrApiKey = encryptionService.encrypt(prowlarr.api_key);
-    await prisma.configuration.upsert({
-      where: { key: 'prowlarr_api_key' },
-      update: { value: encryptedProwlarrApiKey, encrypted: true },
-      create: { key: 'prowlarr_api_key', value: encryptedProwlarrApiKey, encrypted: true },
-    });
-
-    await prisma.configuration.upsert({
-      where: { key: 'prowlarr_indexers' },
-      update: { value: JSON.stringify(prowlarr.indexers) },
-      create: { key: 'prowlarr_indexers', value: JSON.stringify(prowlarr.indexers) },
+    // Prowlarr (or Newznab server) configuration: URL, key, indexers and the detected server type.
+    // Same persisted indexer shape as the Indexers settings tab saves
+    await saveSetupIndexerServer({
+      url: prowlarr.url,
+      apiKey: prowlarr.api_key,
+      indexers: prowlarr.indexers.map((indexer: IndexerConfigInput) => toSavedIndexerConfig(indexer)),
+      detected: indexerServer.serverType,
     });
 
     // Download clients configuration (multi-client support)
@@ -399,7 +456,9 @@ export async function POST(request: NextRequest) {
 
     if (Array.isArray(downloadClient)) {
       // New format: array of clients
-      downloadClientsArray = downloadClient;
+      downloadClientsArray = downloadClient.map((client: Record<string, unknown>, i: number) =>
+        withSetupCategory(client, categoryChoices.choices[i])
+      );
     } else if (downloadClient && typeof downloadClient === 'object') {
       // Legacy format: convert single client to array
       downloadClientsArray = [{
@@ -414,22 +473,18 @@ export async function POST(request: NextRequest) {
         remotePathMappingEnabled: downloadClient.remotePathMappingEnabled || false,
         remotePath: downloadClient.remotePath,
         localPath: downloadClient.localPath,
-        category: 'readmeabook',
-      }];
+      }].map((client) => withSetupCategory(client, categoryChoices.choices[0]));
     } else {
       throw new Error('Invalid download client configuration');
     }
 
-    // Encrypt passwords in download clients
-    const encryptedClients = downloadClientsArray.map(client => ({
-      ...client,
-      password: client.password ? encryptionService.encrypt(client.password) : '',
-    }));
+    // Passwords are encrypted when serialised
+    const storedClients = serializeDownloadClients(downloadClientsArray);
 
     await prisma.configuration.upsert({
       where: { key: 'download_clients' },
-      update: { value: JSON.stringify(encryptedClients) },
-      create: { key: 'download_clients', value: JSON.stringify(encryptedClients) },
+      update: { value: storedClients },
+      create: { key: 'download_clients', value: storedClients },
     });
 
     // Path configuration
@@ -534,7 +589,7 @@ export async function POST(request: NextRequest) {
     await prisma.scheduledJob.updateMany({
       where: {
         type: {
-          in: ['plex_library_scan', 'audible_refresh'],
+          in: AUTO_JOB_TYPES,
         },
       },
       data: {
@@ -543,6 +598,8 @@ export async function POST(request: NextRequest) {
     });
 
     logger.debug('Auto jobs enabled');
+
+    await scheduleAutoJobs();
 
     logger.info('Configuration saved successfully');
 

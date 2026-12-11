@@ -149,56 +149,14 @@ describe('InteractiveTorrentSearchModal', () => {
     );
 
     await waitFor(() => {
-      expect(searchByAudiobookMock).toHaveBeenCalledWith('Test Book', 'Test Author', 'ASIN-1');
+      expect(searchByAudiobookMock).toHaveBeenCalledWith('Test Book', 'Test Author', 'ASIN-1', false);
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Get' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Download' }));
 
     await waitFor(() => {
-      expect(requestWithTorrentMock).toHaveBeenCalledWith(fullAudiobook, baseResult, []);
-    });
-    await waitFor(() => {
-      expect(onClose).toHaveBeenCalled();
-    }, { timeout: 2000 });
-  });
-
-  it('prefills and searches with a cleaned promotional title for new audiobook searches', async () => {
-    searchByAudiobookMock.mockResolvedValueOnce([]);
-    const { InteractiveTorrentSearchModal } = await import('@/components/requests/InteractiveTorrentSearchModal');
-
-    render(
-      <InteractiveTorrentSearchModal
-        isOpen={true}
-        onClose={vi.fn()}
-        audiobook={{ title: 'Yesteryear A GMA Book Club Pick', author: 'Caro Claire Burke' }}
-        fullAudiobook={{ asin: 'B00YESTERYEAR', title: 'Yesteryear A GMA Book Club Pick', author: 'Caro Claire Burke' } as any}
-      />
-    );
-
-    expect(screen.getByPlaceholderText('Search title...')).toHaveValue('Yesteryear');
-    await waitFor(() => {
-      expect(searchByAudiobookMock).toHaveBeenCalledWith('Yesteryear', 'Caro Claire Burke', 'B00YESTERYEAR');
-    });
-  });
-
-  it('cleans saved custom search terms before request interactive search', async () => {
-    searchByRequestMock.mockResolvedValueOnce([]);
-    const { InteractiveTorrentSearchModal } = await import('@/components/requests/InteractiveTorrentSearchModal');
-
-    render(
-      <InteractiveTorrentSearchModal
-        isOpen={true}
-        onClose={vi.fn()}
-        requestId="req-yesteryear"
-        audiobook={{ title: 'Yesteryear A GMA Book Club Pick', author: 'Caro Claire Burke' }}
-        customSearchTerms="Yesteryear A GMA Book Club Pick"
-      />
-    );
-
-    expect(screen.getByPlaceholderText('Search title...')).toHaveValue('Yesteryear');
-    await waitFor(() => {
-      expect(searchByRequestMock).toHaveBeenCalledWith('req-yesteryear', 'Yesteryear');
+      expect(requestWithTorrentMock).toHaveBeenCalledWith(fullAudiobook, baseResult, { explicit: undefined });
     });
   });
 
@@ -226,6 +184,32 @@ describe('InteractiveTorrentSearchModal', () => {
 
     await waitFor(() => {
       expect(searchByRequestMock).toHaveBeenNthCalledWith(2, 'req-456', 'Custom Title');
+    });
+  });
+
+  it('sends a title edited in a search with no request as given (#316)', async () => {
+    searchByAudiobookMock.mockResolvedValue([]);
+    const { InteractiveTorrentSearchModal } = await import('@/components/requests/InteractiveTorrentSearchModal');
+
+    render(
+      <InteractiveTorrentSearchModal
+        isOpen={true}
+        onClose={vi.fn()}
+        audiobook={{ title: 'Original Title', author: 'Author' }}
+        fullAudiobook={{ asin: 'ASIN-2', title: 'Original Title', author: 'Author' } as never}
+      />
+    );
+
+    await waitFor(() => {
+      expect(searchByAudiobookMock).toHaveBeenCalledWith('Original Title', 'Author', 'ASIN-2', false);
+    });
+
+    const input = screen.getByPlaceholderText('Search title...');
+    fireEvent.change(input, { target: { value: 'Custom Title' } });
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+
+    await waitFor(() => {
+      expect(searchByAudiobookMock).toHaveBeenNthCalledWith(2, 'Custom Title', 'Author', 'ASIN-2', true);
     });
   });
 

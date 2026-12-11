@@ -6,7 +6,9 @@
 import { NextResponse } from 'next/server';
 import { ConfigurationService } from '@/lib/services/config.service';
 import { prisma } from '@/lib/db';
+import { isLocalLoginEnabled } from '@/lib/services/auth/local-account';
 import { RMABLogger } from '@/lib/utils/logger';
+import { EXPLICIT_MARK_SETTING_KEY } from '@/lib/constants/explicit-mark';
 
 const logger = RMABLogger.create('API.Auth.Providers');
 
@@ -32,21 +34,26 @@ export async function GET() {
       const registrationEnabled = (await configService.get('auth.registration_enabled')) === 'true';
       const oidcProviderName = await configService.get('oidc.provider_name') || 'SSO';
 
-      // Check if any local users exist in database (for login form visibility)
+      // Audiobookshelf mode and DISABLE_LOCAL_LOGIN not 'true': the rule the Users page's Add User follows too
+      const localLoginEnabled = await isLocalLoginEnabled(backendMode);
+
+      // Check if any local users exist in database (for login form visibility); soft-deleted users can't sign in
       const hasLocalUsers = (await prisma.user.count({
-        where: { authProvider: 'local' }
+        where: { authProvider: 'local', deletedAt: null }
       })) > 0;
 
       const providers: string[] = [];
       if (oidcEnabled) providers.push('oidc');
-      // Add 'local' provider if not disabled and (users exist OR registration is enabled)
+      // Add 'local' provider if local login is enabled and (users exist OR registration is enabled)
       // Registration needs local auth form to be shown even when no users exist yet
-      if ((hasLocalUsers || registrationEnabled) && !localLoginDisabled) providers.push('local');
+      if (localLoginEnabled && (hasLocalUsers || registrationEnabled)) providers.push('local');
 
       return NextResponse.json({
         backendMode: 'audiobookshelf',
+        // The pages show the Explicit mark only when this is true (#542; off by default)
+        explicitMarkEnabled: (await configService.get(EXPLICIT_MARK_SETTING_KEY)) === 'true',
         providers,
-        registrationEnabled: !localLoginDisabled && registrationEnabled,
+        registrationEnabled: localLoginEnabled && registrationEnabled,
         hasLocalUsers,
         oidcProviderName: oidcEnabled ? oidcProviderName : null,
         localLoginDisabled,
@@ -54,16 +61,18 @@ export async function GET() {
         automationEnabled,
       });
     } else {
-      // Plex mode - check if local admin exists (setup admin)
+      // Plex mode - check if local admin exists (setup admin); soft-deleted users can't sign in
       const hasLocalUsers = (await prisma.user.count({
         where: {
           plexId: { startsWith: 'local-' },
-          isSetupAdmin: true
+          isSetupAdmin: true,
+          deletedAt: null
         }
       })) > 0;
 
       return NextResponse.json({
         backendMode: 'plex',
+        explicitMarkEnabled: false, // Audiobookshelf only (#542)
         providers: ['plex'],
         registrationEnabled: false,
         hasLocalUsers,

@@ -9,6 +9,11 @@ import { prisma } from '@/lib/db';
 import { getJobQueueService } from '@/lib/services/job-queue.service';
 import { TorrentResult } from '@/lib/utils/ranking-algorithm';
 import { RMABLogger } from '@/lib/utils/logger';
+import { denyWithoutInteractiveSearchAccess } from '@/lib/middleware/interactive-search-access';
+import { guardFallbackTorrents, guardTorrentSelection, rejectedSelectionResponse } from '@/lib/services/download-selection-guard';
+import { hideStoredPick } from '@/lib/services/request-detail-query';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { refuseAccessRequest } from '@/lib/services/access-request-guard';
 
 const logger = RMABLogger.create('API.SelectTorrent');
 
@@ -29,19 +34,24 @@ export async function POST(
         );
       }
 
+      const accessDenied = await denyWithoutInteractiveSearchAccess(req.user.id);
+      if (accessDenied) return accessDenied;
+
       const { id } = await params;
-      const body = await req.json();
-      const { torrent, candidates } = body as { torrent: TorrentResult; candidates?: TorrentResult[] };
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) return bodyResult.response;
+      const body = bodyResult.data;
+      const { torrent: rawTorrent } = (body ?? {}) as { torrent?: TorrentResult };
 
-      if (!torrent) {
-        return NextResponse.json(
-          { error: 'ValidationError', message: 'Torrent data is required' },
-          { status: 400 }
-        );
-      }
+      // Only magnet links or Prowlarr download links may be fetched on the user's behalf
+      const torrentCheck = await guardTorrentSelection(rawTorrent);
+      if (!torrentCheck.ok) return rejectedSelectionResponse(torrentCheck.error);
+      const torrent = torrentCheck.value;
+      const candidates = await guardFallbackTorrents(body?.candidates);
 
-      const requestRecord = await prisma.request.findUnique({
-        where: { id },
+      // A deleted request answers 404 for everyone
+      const requestRecord = await prisma.request.findFirst({
+        where: { id, deletedAt: null },
         include: {
           audiobook: true,
         },
@@ -62,10 +72,22 @@ export async function POST(
         );
       }
 
+      // An access request (#624) is never searched, downloaded or imported, in any status, for any role
+      const accessRefusal = await refuseAccessRequest(id);
+      if (accessRefusal) return accessRefusal;
+
       // Check if request is awaiting approval
       if (requestRecord.status === 'awaiting_approval') {
         return NextResponse.json(
           { error: 'AwaitingApproval', message: 'This request is awaiting admin approval. You cannot download torrents until it is approved.' },
+          { status: 403 }
+        );
+      }
+
+      // A denied request stays denied: only an admin can pick a release for it
+      if (requestRecord.status === 'denied' && req.user.role !== 'admin') {
+        return NextResponse.json(
+          { error: 'RequestDenied', message: 'This request was denied by an admin. You cannot download a release for it.' },
           { status: 403 }
         );
       }
@@ -120,11 +142,8 @@ export async function POST(
           where: { id },
           data: {
             status: 'awaiting_approval',
-            // Store the selected torrent, embedding fallback candidates so the
-            // approve flow can retry a close-scoring alternative on failure.
-            selectedTorrent: (candidates && candidates.length > 0
-              ? { ...torrent, fallbackCandidates: candidates.slice(0, 5) }
-              : torrent) as any,
+            selectedTorrent: (candidates.length ? { ...torrent, fallbackCandidates: candidates } : torrent) as any, // Store the selected torrent
+            autoRerequestCount: 0, // a user retry restarts the automatic re-request backoff
             updatedAt: new Date(),
           },
           include: {
@@ -147,7 +166,7 @@ export async function POST(
 
         return NextResponse.json({
           success: true,
-          request: updated,
+          request: hideStoredPick(updated, req.user.role),
           message: 'Request submitted for admin approval',
         });
       }
@@ -164,7 +183,7 @@ export async function POST(
           author: requestRecord.audiobook.author,
         },
         torrent,
-        candidates
+        ...(candidates.length ? [candidates] as const : [])
       );
 
       // Send approved notification (user has now committed to downloading)
@@ -185,6 +204,7 @@ export async function POST(
           status: 'downloading',
           progress: 0,
           errorMessage: null,
+          autoRerequestCount: 0, // a user retry restarts the automatic re-request backoff
           updatedAt: new Date(),
         },
         include: {
@@ -194,7 +214,7 @@ export async function POST(
 
       return NextResponse.json({
         success: true,
-        request: updated,
+        request: hideStoredPick(updated, req.user.role),
         message: 'Torrent download initiated',
       });
     } catch (error) {

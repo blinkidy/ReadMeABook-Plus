@@ -11,14 +11,19 @@ import { checkApiTokenCreateRateLimit } from '@/lib/utils/rateLimit';
 import { MAX_TOKENS_PER_USER } from '@/lib/constants/api-tokens';
 import { generateApiToken } from '@/lib/utils/api-token';
 import { z } from 'zod';
+import { errorForLog, zodIssueDetails } from '@/lib/utils/zod-validation';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { getRegistrationRefusal } from '@/lib/services/auth/local-account-status';
+import { checkApprovalTokenCreate, isTokenApprovalEnabled } from '@/lib/services/api-token-approval';
 
 const logger = RMABLogger.create('API.Admin.ApiTokens');
 
 const CreateTokenSchema = z.object({
   name: z.string().min(1).max(100),
   expiresAt: z.string().datetime().nullable().optional(),
-  userId: z.string().uuid().optional(), // Admin can specify which user the token acts as
+  userId: z.string().guid().optional(), // Admin can specify which user the token acts as
   role: z.enum(['admin', 'user']).optional(), // Accepted for compatibility, but cannot differ from target user role
+  canApproveRequests: z.boolean().optional(), // Opt-in: only on the admin's own token (see api-token-approval.ts)
 });
 
 /**
@@ -29,17 +34,21 @@ export async function GET(request: NextRequest) {
   return requireAuth(request, (req: AuthenticatedRequest) =>
     requireAdmin(req, async () => {
       try {
-        const tokens = await prisma.apiToken.findMany({
-          include: {
-            createdBy: {
-              select: { id: true, plexUsername: true },
+        // The create form offers "Can approve requests" (own token only) while the setting is on
+        const [tokens, approvalTokensAvailable] = await Promise.all([
+          prisma.apiToken.findMany({
+            include: {
+              createdBy: {
+                select: { id: true, plexUsername: true },
+              },
+              tokenUser: {
+                select: { id: true, plexUsername: true, role: true },
+              },
             },
-            tokenUser: {
-              select: { id: true, plexUsername: true, role: true },
-            },
-          },
-          orderBy: { createdAt: 'desc' },
-        });
+            orderBy: { createdAt: 'desc' },
+          }),
+          isTokenApprovalEnabled().catch(() => false),
+        ]);
 
         const sanitized = tokens.map((t) => ({
           id: t.id,
@@ -53,11 +62,12 @@ export async function GET(request: NextRequest) {
           lastUsedAt: t.lastUsedAt,
           expiresAt: t.expiresAt,
           createdAt: t.createdAt,
+          canApproveRequests: t.canApproveRequests === true,
         }));
 
-        return NextResponse.json({ tokens: sanitized });
+        return NextResponse.json({ tokens: sanitized, approvalTokensAvailable });
       } catch (error) {
-        logger.error('Failed to list API tokens', { error: error instanceof Error ? error.message : String(error) });
+        logger.error('Failed to list API tokens', { error: errorForLog(error) });
         return NextResponse.json({ error: 'Failed to list API tokens' }, { status: 500 });
       }
     })
@@ -87,8 +97,10 @@ export async function POST(request: NextRequest) {
           );
         }
 
-        const body = await req.json();
-        const { name, expiresAt, userId, role } = CreateTokenSchema.parse(body);
+        const bodyResult = await readJsonBody(req);
+        if (!bodyResult.ok) return bodyResult.response;
+        const body = bodyResult.data;
+        const { name, expiresAt, userId, role, canApproveRequests } = CreateTokenSchema.parse(body);
 
         // Determine target user (defaults to the admin themselves)
         const targetUserId = userId || req.user!.id;
@@ -96,11 +108,34 @@ export async function POST(request: NextRequest) {
         // Verify the target user exists
         const targetUser = await prisma.user.findUnique({
           where: { id: targetUserId },
-          select: { id: true, role: true, plexUsername: true },
+          select: { id: true, role: true, plexUsername: true, registrationStatus: true },
         });
 
         if (!targetUser) {
           return NextResponse.json({ error: 'Target user not found' }, { status: 404 });
+        }
+
+        if (getRegistrationRefusal(targetUser.registrationStatus)) {
+          return NextResponse.json(
+            { error: 'Cannot create a token for an account that is not approved' },
+            { status: 403 }
+          );
+        }
+
+        let storedExpiry = expiresAt ? new Date(expiresAt) : null;
+        if (canApproveRequests === true) {
+          const rule = await checkApprovalTokenCreate({
+            callerId: req.user!.id,
+            callerRole: req.user!.id === targetUser.id ? targetUser.role : req.user!.role,
+            targetUserId: targetUser.id,
+            expiresAt,
+            nowMs: Date.now(),
+          });
+          if (!rule.ok) {
+            logger.warn('Approval token create refused', { reason: rule.reason, adminId: req.user!.id, targetUserId: targetUser.id });
+            return NextResponse.json({ error: rule.error }, { status: rule.status });
+          }
+          storedExpiry = rule.expiresAt;
         }
 
         // Enforce per-user token cap (count only active, non-expired tokens)
@@ -152,7 +187,8 @@ export async function POST(request: NextRequest) {
             role: tokenRole,
             createdById: req.user!.id,
             userId: targetUserId,
-            expiresAt: expiresAt ? new Date(expiresAt) : null,
+            expiresAt: storedExpiry,
+            canApproveRequests: canApproveRequests === true,
           },
         });
 
@@ -162,6 +198,8 @@ export async function POST(request: NextRequest) {
           createdBy: req.user!.username,
           targetUser: targetUser.plexUsername,
           role: tokenRole,
+          canApproveRequests: canApproveRequests === true,
+          expiresAt: storedExpiry?.toISOString() ?? null,
         });
 
         return NextResponse.json({
@@ -172,15 +210,16 @@ export async function POST(request: NextRequest) {
             role: apiToken.role,
             expiresAt: apiToken.expiresAt,
             createdAt: apiToken.createdAt,
+            canApproveRequests: apiToken.canApproveRequests === true,
           },
           // Full token is returned ONLY on creation
           fullToken,
         }, { status: 201 });
       } catch (error) {
-        logger.error('Failed to create API token', { error: error instanceof Error ? error.message : String(error) });
+        logger.error('Failed to create API token', { error: errorForLog(error) });
 
         if (error instanceof z.ZodError) {
-          return NextResponse.json({ error: 'Validation error', details: error.errors }, { status: 400 });
+          return NextResponse.json({ error: 'Validation error', details: zodIssueDetails(error) }, { status: 400 });
         }
 
         return NextResponse.json({ error: 'Failed to create API token' }, { status: 500 });

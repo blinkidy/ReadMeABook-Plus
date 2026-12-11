@@ -4,16 +4,20 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { ProwlarrService } from '@/lib/integrations/prowlarr.service';
+import { testIndexerServer } from '@/lib/integrations/indexer-server-detect';
+import { indexerUrlProblem } from '@/lib/utils/prowlarr-url';
 import { requireSetupIncomplete } from '@/lib/middleware/auth';
 import { RMABLogger } from '@/lib/utils/logger';
+import { readJsonBody } from '@/lib/utils/request-body';
 
 const logger = RMABLogger.create('API.Setup.TestProwlarr');
 
 export async function POST(request: NextRequest) {
   return requireSetupIncomplete(request, async (req) => {
   try {
-    const { url, apiKey } = await req.json();
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) return bodyResult.response;
+    const { url, apiKey } = bodyResult.data;
 
     if (!url || !apiKey) {
       return NextResponse.json(
@@ -22,19 +26,26 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Create a new ProwlarrService instance with test credentials
-    const prowlarrService = new ProwlarrService(url, apiKey);
+    if (typeof url !== 'string' || typeof apiKey !== 'string') {
+      return NextResponse.json({ success: false, error: 'URL and API key must be text' }, { status: 400 });
+    }
+    const urlProblem = indexerUrlProblem(url);
+    if (urlProblem) {
+      return NextResponse.json({ success: false, error: urlProblem }, { status: 400 });
+    }
+    const actualApiKey = apiKey;
 
-    // Test connection and get indexers
-    const indexers = await prowlarrService.getIndexers();
-
-    // Only return enabled indexers
-    const enabledIndexers = indexers.filter((indexer) => indexer.enable);
+    // Prowlarr as always; a Newznab server only when that address answered but not as Prowlarr
+    const result = await testIndexerServer(url, actualApiKey);
+    // Prowlarr: only enabled indexers. A Newznab server is its one indexer
+    const enabledIndexers = result.indexers.filter((indexer) => indexer.enable);
 
     return NextResponse.json({
       success: true,
+      serverType: result.serverType,
+      ...(result.serverName ? { serverName: result.serverName } : {}),
       indexerCount: enabledIndexers.length,
-      totalIndexers: indexers.length,
+      totalIndexers: result.indexers.length,
       indexers: enabledIndexers.map((indexer) => ({
         id: indexer.id,
         name: indexer.name,

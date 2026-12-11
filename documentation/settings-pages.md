@@ -17,7 +17,8 @@ src/app/admin/settings/
 │   ├── types.ts                  # Shared TypeScript interfaces
 │   └── helpers.ts                # Business logic (206 lines)
 ├── hooks/
-│   └── useSettings.ts            # Global settings hook
+│   ├── useSettings.ts            # Global settings hook
+│   └── useSettingsTabUrlState.ts # Active tab <-> ?tab=
 └── tabs/                         # Feature modules
     ├── LibraryTab/               # Plex/Audiobookshelf config
     │   ├── LibraryTab.tsx
@@ -65,35 +66,34 @@ src/app/admin/settings/
 ## Sections
 
 1. **Plex** - URL, token (masked), library ID, Audible region, filesystem scan trigger toggle
-2. **Audiobookshelf** - URL, API token (masked), library ID, Audible region, filesystem scan trigger toggle
+2. **Audiobookshelf** - URL, API token (masked), library ID, Audible region, filesystem scan trigger toggle, requester tags toggle (`audiobookshelf.tag_requester`, `RequesterTagOption.tsx`; amber box of names that share, lack or overlap a tag while ticked; [requester-tags.md](features/requester-tags.md)), Explicit mark switch (`audiobookshelf.explicit_mark_enabled`, off by default, `ExplicitMarkOption.tsx`, field `explicitMarkEnabled`; [explicit-flag.md](features/explicit-flag.md))
 3. **Prowlarr** - URL, API key (masked), indexer selection with priority, seeding time, RSS monitoring toggle, **audiobook/ebook categories per indexer**
 4. **Download Client** - Type (qBittorrent, Transmission, SABnzbd), URL, credentials (masked), custom download path (per-client relative sub-path with live preview)
-5. **Paths** - Download + media directories, audiobook organization template, metadata tagging toggle, chapter merging toggle, Plex format coercion toggle
+5. **Paths** - Download + media directories, audiobook organization template, metadata tagging toggle, chapter merging toggle, Plex format coercion toggle. Audiobookshelf mode: the tagging toggle is replaced by the Library files section (`LibraryFilesSection.tsx`: File placement + Metadata radios, chapter merge moved in; guards both ways, stored conflict blocks Save via `pathsPlacementConflict()`) → [features/library-placement.md](features/library-placement.md)
 6. **E-book Sidecar** - Multi-source ebook downloads (Anna's Archive + Indexer Search), preferred format
 7. **BookDate** - AI provider, API key (encrypted), model selection, library scope, custom prompt, swipe history
 8. **Notifications** - Multiple backends (Discord, Pushover), event subscriptions, test functionality
+9. **Discord** (#231, `tabs/DiscordTab/`, saves itself) - Discord bot: enable switch, bot token (masked, encrypted), server / request channel / admin role / requester role (who may `/request`; empty = every linked user, admins always) / admin channel IDs (inline error unless 15-20 digits; no admin channel = no approval message, admins approve on the web), Request cards select (requester's DMs default / request channel / both; `requestCardMode`), status pill (`GET /api/admin/settings/discord` `status`), Test (`POST test-discord`: bot name, servers, names for the IDs, invite link), Save (`PUT`). Load = one GET to RMAB, never a Discord call (enabled or not); a failed load shows an error + Retry and no form; after an enabling Save the status is re-read up to 5 × 1 s → [integrations/discord-bot.md](integrations/discord-bot.md)
+10. **API** (`tabs/ApiTab/`, saves itself) - API tokens for every user; "Allow API tokens to approve requests" switch (`TokenApprovalSetting.tsx`, setting `api_tokens.allow_request_approval`, off by default, saves on toggle via `PATCH /api/admin/settings/api-tokens`); "Can approve requests" on the admin's own token → [backend/services/api-tokens.md](backend/services/api-tokens.md#request-approval-opt-in-approve-only)
+
+**Active tab:** in the address, `/admin/settings?tab=<id>`: `library` (default, no param), `auth` (Audiobookshelf mode only), `prowlarr`, `download`, `paths`, `ebook`, `bookdate`, `notifications`, `discord`, `api`. A click pushes a history entry (`window.history.pushState`, synced by Next.js, no server round trip), so reload, back/forward and links keep the tab; an unknown tab or one `getTabs(backendMode)` doesn't offer shows `library` and the URL is left alone (`hooks/useSettingsTabUrlState.ts`).
 
 ## E-book Sidecar
 
 **Purpose:** Configure ebook download sources and preferences to accompany audiobook downloads.
 
-**Tab Structure (4 sections):**
+**Tab Structure (3 sections):**
 
 1. **Anna's Archive Section**
    - Enable toggle for Anna's Archive downloads
    - Base URL (default: `https://annas-archive.gl`)
-   - FlareSolverr URL (optional, for Cloudflare bypass), with a "Test" button
+   - FlareSolverr URL (optional, for Cloudflare bypass)
 
-2. **Book Search (Hardcover) Section**
-   - One admin-level Hardcover API key (`hardcover_search_api_key`, encrypted), shared across all users — separate from any personal Hardcover token used for shelf-sync
-   - "Test" button (`POST /api/admin/settings/ebook/test-hardcover`) validates the key via a live Hardcover search before saving
-   - When set, book search always queries Hardcover in parallel with Audible, surfacing books with no audiobook edition. See [Hardcover book search fallback](integrations/hardcover-search.md).
-
-3. **Indexer Search Section**
+2. **Indexer Search Section**
    - Enable toggle for indexer-based ebook search via Prowlarr
    - Hint directing users to Indexers tab for category configuration
 
-4. **General Settings Section** (visible when any source enabled)
+3. **General Settings Section** (visible when any source enabled)
    - Preferred format: EPUB (recommended), PDF, MOBI, AZW3, Any
    - Auto-grab toggle: Automatically create ebook requests after audiobook downloads
    - Kindle fix toggle: Apply compatibility fixes to EPUB files (only visible when EPUB format selected)
@@ -108,7 +108,6 @@ src/app/admin/settings/
 | `ebook_kindle_fix_enabled` | `false` | Apply Kindle compatibility fixes to EPUB files |
 | `ebook_sidecar_base_url` | `https://annas-archive.gl` | Anna's Archive mirror |
 | `ebook_sidecar_flaresolverr_url` | `` | FlareSolverr URL |
-| `hardcover_search_api_key` | `` | Admin-level Hardcover API key (encrypted), powers book search for all users |
 
 **Behavior:**
 - If Anna's Archive enabled → Searches Anna's Archive first
@@ -161,17 +160,23 @@ src/app/admin/settings/
 
 **Configuration:**
 - Key: `audible.region` (string, default: 'us')
-- Supported regions: US, Canada, UK, Australia, India
-- UI: Dropdown selector in Library tab (both Plex and Audiobookshelf settings)
+- Supported regions: any key of `AUDIBLE_REGIONS` (see [integrations/audible.md](integrations/audible.md#region-configuration))
+- UI: Dropdown selector in Library tab (both Plex and Audiobookshelf settings), built from `AUDIBLE_REGIONS`; non-English regions show ` *` + amber warning
 - No validation required (immediate save)
+- **Language filter:** checkbox `Only show books in {Language}` under the region (`audible.language_filter`, off by default), saved with the region ([audible-language-filter.md](integrations/audible-language-filter.md))
 
 **Why It Matters:**
 - Each Audible region uses different ASINs for the same audiobook
 - Users must match their RMAB region to their Plex/Audiobookshelf metadata engine region
 - Mismatched regions cause poor search results and failed metadata matching
 
+**Changing region on an existing library:**
+- Can re-request and re-download books already in the library: their ASINs differ in the new marketplace, so watched-list auto-requests treat them as missing (issue #256, not fixed)
+- Home-page category sections hold the old region's category IDs; users must remove them and pick categories again after the change
+
 **Help Text:**
 "Select the Audible region that matches your metadata engine (Audnexus/Audible Agent) configuration in [Plex/Audiobookshelf]. This ensures accurate book matching and metadata."
+- Plex only (Library tab and setup wizard backend step): the parenthesis reads "(Audnexus)", and the text appends: "Your Plex audiobook library must use the Audnexus agent: ReadMeABook matches books by the Audible ID it adds." (#298, see [integrations/plex.md](integrations/plex.md))
 
 **Implementation:**
 - Affects all Audible API calls (base URL changes per region)
@@ -188,8 +193,10 @@ src/app/admin/settings/
 
 **Configuration:**
 - Key: `audiobook_path_template` (string, default: `{author}/{title} {asin}`)
-- Variables: `{author}`, `{title}`, `{narrator}`, `{asin}`, `{year}`
-- Optional variables (narrator, asin, year) removed if not available
+- Variables: `{author}`, `{primaryAuthor}`, `{title}`, `{narrator}`, `{asin}`, `{year}`, `{series}`, `{seriesPart}`
+- `{primaryAuthor}`: first author of `{author}` (split on `,` `;` `&`; see [file-organization.md](phase3/file-organization.md#target-structure))
+- `{seriesPart:00}` / `:000` / `:0000`: series part padded to 2, 3 or 4 digits (`1` → `01`, `1-3` → `01-03`); other shapes unchanged
+- Optional variables removed if not available
 - Template validated on test, shows preview examples
 
 **UI (PathsTab):**
@@ -200,24 +207,19 @@ src/app/admin/settings/
 - Preview examples showing 2-3 sample paths with actual data
 
 **Validation:**
-- Must contain at least `{author}` or `{title}` (required variables)
-- Cannot be empty or only contain optional variables
-- Invalid templates show error message
+- Cannot be empty; must be a relative path (no leading `/`, `\`, `C:`)
+- Every `{...}` must be a supported variable or a conditional block holding one
+- Only `seriesPart` takes a format, and only `00`, `000` or `0000`; any other `{name:format}` gives `Unsupported format`
+- `< > : " | ? *` outside variables are rejected; use `/`, not `\`
+- Invalid templates show an error message in the Paths tab (saving is not blocked)
 - Valid templates show preview paths
 
 **Examples:**
 - `{author}/{title} {asin}` → `Douglas Adams/The Hitchhiker's Guide to the Galaxy B0009JKV9W/`
 - `{author}/{title} ({year})` → `Douglas Adams/The Hitchhiker's Guide to the Galaxy (2005)/`
 - `{author}/{narrator}/{title}` → `Douglas Adams/Stephen Fry/The Hitchhiker's Guide to the Galaxy/`
-
-## Audiobook Codec Preferences
-
-- Location: Settings → Indexers → Audiobook Codec Preferences.
-- `indexer.xhe_aac_penalty`: 0–100% final score reduction, default 100%; 0 disables.
-- Applies once to audiobook release titles labeled xHE-AAC or USAC, after priority/flag bonuses.
-- 100% excludes marked releases from automatic downloads; interactive search permits manual selection.
-- Settings API validates and persists the percentage; existing clients omitting it preserve its current value.
-- Bitrate/sample rate alone are not codec identifiers; unmarked releases cannot be detected before download.
+- `{primaryAuthor}/{title}` with author `Douglas Preston, Lincoln Child` → `Douglas Preston/Relic/`
+- `{author}/{series}/{seriesPart:00} - {title}` → `Douglas Preston, Lincoln Child/Pendergast/01 - Relic/`
 
 ## Filesystem Scan Trigger
 
@@ -226,17 +228,18 @@ src/app/admin/settings/
 **Configuration:**
 - Plex: `plex.trigger_scan_after_import` (boolean, default: false)
 - Audiobookshelf: `audiobookshelf.trigger_scan_after_import` (boolean, default: false)
+- Audiobookshelf: `audiobookshelf.ebook_library_id` (string, default: empty = audiobook library) — library scanned after an ebook import
 
 **UI:**
 - Checkbox toggle in both Plex and Audiobookshelf settings tabs
+- Audiobookshelf: "Ebook Library" dropdown under the checkbox, shown while it is on ("Same as audiobook library" = empty); a saved id not in the loaded list shows as "Unknown library (<id>)" so the stale value stays visible
+- `PUT /api/admin/settings/audiobookshelf` `ebookLibraryId`: string, trimmed, `''` clears; omitted keeps the saved value; any other type → 400, nothing saved. `GET /api/admin/settings` → `audiobookshelf.ebookLibraryId` (`''` when unset)
 - Default: Unchecked (disabled)
 - Help text: "Only enable this if you have [Plex/Audiobookshelf]'s filesystem watcher (automatic scanning) disabled. Most users should leave this disabled and rely on [Plex/Audiobookshelf]'s built-in automatic detection."
 
 **Behavior:**
-- When enabled for Plex: After `organize_files` completes, RMAB preserves the existing library refresh behavior
-- When enabled for Audiobookshelf: RMAB only considers imports placed under `media_dir`; BookOrbit-only EPUB imports outside that root are skipped
-- When the Audiobookshelf watcher is active: RMAB relies on its queued filesystem updates instead of starting a redundant full scan
-- When the Audiobookshelf watcher is disabled: RMAB debounces scans per library and runs a trailing scan when another import arrives during an active scan
+- When enabled: After `organize_files` job completes, RMAB triggers filesystem scan in media server
+- Library scanned: audiobook import → audiobook library; ebook import → Audiobookshelf ebook library when set, else audiobook library (Plex: always the audiobook library)
 - When disabled: User relies on media server's filesystem watcher or manual scans
 - Error handling: Scan failures logged but don't fail organize job (graceful degradation)
 
@@ -275,13 +278,27 @@ src/app/admin/settings/
 2. **Changing indexer settings** (enable/disable, priority, seeding time, RSS):
    - No test required
    - Can save immediately if URL/API key unchanged
-3. **Changing URL or API key:**
+3. **Newznab server (#635):** one hint under the URL (`NEWZNAB_HINT`, `src/components/admin/indexers/newznab-hint.ts`, also in the wizard): "A Newznab server (one indexer, or NZBHydra2) also works here, for Usenet only." Labels stay Prowlarr.
+   - Test/Fetch reads `serverType` (`prowlarr`|`newznab`). The list's type is the saved `prowlarr.serverType` (settings GET), or the other one while `prowlarr.redetect` is set (client only). A result of another type clears the configured indexers (`onClearIndexers`, even after "Keep saved indexers") and says why; `redetect` = result differs from the saved type (kept off the object when false, so a test alone leaves no unsaved change). While the found type differs from the saved one, a Test does not reload the saved list (it would be read as the saved type). A list fetched from a server of the other type (`IndexerManagement` `serverType` prop = the list's type) has no live Add buttons. "Newznab server detected" and the amber type-changed note show only for the URL and key the fetch used; the note goes once indexers are added again. Test, Refresh and the end of a save change only the fields they own (functional updaters), so an edit made meanwhile is kept; the test message goes after a save. A Test answer counts only while the URL and key on screen are the ones it sent (else ignored: no result, type or validation); one that ends while a save runs is shown after that save (#661).
+   - Newznab Test message: `Connected to a Newznab server (<serverName>), Usenet only. Found 1 indexer`, plus `. Searches find nothing until a Usenet client (SABnzbd or NZBGet) is added under Download Client` when `GET download-clients` has no enabled Usenet client.
+   - Save (`saveIndexerServer` in `lib/helpers.ts`): `PUT prowlarr {url, apiKey, redetect?}`; a refusal shows the route's `error` as returned (e.g. a URL with `?` or `#`); the answer's `serverType` replaces the shown one and `redetect` is dropped (`withSavedServerType`), except when `serverTypeConfirmed:false`, whose `message` is shown as an error: `redetect` then stays in the settings but not in the saved snapshot (`savedSnapshotOf`), so Save stays enabled and the next save probes again. That pending `redetect` is an Indexers change only: other tabs compare settings without it (and the E-book save stores a snapshot without it). A `redetect` the save did not send (set by a Test that ended meanwhile) stays after a confirmed save while the found type is not the stored one (#661). While `redetect` is set the list on screen (built for the found type) is sent with every save (`useConfiguredIndexers(setMessage, redetectPending)`), so a save that confirms the type and clears the stored list stores it again. `indexersCleared` with no list in the save reloads the list once (a failed reload shows one error instead: "Settings saved, but the indexer list could not be reloaded. On the Indexers tab, test the connection to reload it.", which a successful Test clears like the load-failure banner, `isIndexerLoadFailureMessage`; #664) and shows "Settings saved. The server type changed, ...".
+4. **Changing URL or API key:**
    - Validation required before saving
    - User clicks "Test Connection"
    - On success: Indexers refresh automatically, "Save Changes" enabled
-4. **Button text adapts:**
+5. **Button text adapts:**
    - "Test Connection" when URL/API key changed
    - "Refresh Indexers" when connection info unchanged
+
+**Saved credentials in test and save routes** (`resolveSecretForUrl`, `src/lib/utils/saved-credential.ts`; loaders in `src/lib/services/saved-credentials.service.ts`):
+- A masked secret (`••••…`; `********` for download clients; empty for ABS test / download clients with a saved password) means "use the saved one"
+- Reused only when the URL being tested or saved equals the saved URL (`isSameServiceUrl`: same origin + path, trailing slash ignored) → else 400 "re-enter … for the new address" naming where to find it (`CREDENTIAL_HELP`); nothing is saved or contacted
+- Test routes: `setup/test-abs` (`audiobookshelf.server_url`), `admin/settings/test-plex` (`plex_url`), `admin/settings/test-prowlarr` (`prowlarr_url` → `PROWLARR_URL`), `admin/settings/download-clients/{test,categories}` (client by `clientId`), legacy `test-download-client` (the same-type client saved at that URL)
+- Save routes: `PUT admin/settings/plex`, `prowlarr`, `audiobookshelf`, `download-clients/[id]`, legacy `download-client` (checked before anything is written)
+- OIDC (`PUT admin/settings/oidc`): masked or empty `clientSecret` keeps the saved secret only for the saved `oidc.issuer_url`; empty issuer = OIDC disabled (`oidc.enabled` saved false), no secret needed; all OIDC keys written in one transaction (`ConfigurationService.setManyAtomic`). Settings UI shows the route's `error` text and saves registration settings even if the OIDC save is refused
+- Notifications (`PUT admin/notifications/[id]`): Apprise/ntfy masked secrets kept only while `serverUrl` is unchanged (ntfy: empty = `https://ntfy.sh`) → else 400 listing the fields to re-enter; Discord/Pushover unchanged (see notifications.md)
+- BookDate (`POST bookdate/config`) without a new `apiKey`: saved key kept only for the same provider and, for custom, the same `baseUrl`. Other built-in provider → 400; switching to custom → stored empty; new custom `baseUrl` with a non-empty saved key → 400 re-enter. `clearApiKey: true` (custom only; UI checkbox "This endpoint needs no API key") stores an empty key. Built-in provider with no saved key → 400 "There is no saved API key for this provider. Enter one."
+- `CREDENTIAL_HELP` kinds: audiobookshelf, plex, prowlarr, downloadClient, oidc, apprise, ntfy, bookdate
 
 **BookDate (Admin Settings):**
 1. **On tab load:** Current BookDate global configuration loaded from database automatically
@@ -315,7 +332,8 @@ src/app/admin/settings/
 
 **GET /api/admin/settings/prowlarr/indexers**
 - Returns current indexer configuration merged with available Prowlarr indexers
-- Loads saved settings (enabled, priority, seeding time, RSS) from database
+- Loads saved settings (enabled, priority, RSS, categories, seeding time, ratio limit, remove-after-processing) from database
+- Per-indexer fields mapped by `toSavedIndexerConfig()` (`src/lib/utils/indexer-config.ts`); identity (name, protocol) from Prowlarr
 - Merges with live indexer list from Prowlarr
 - Admin auth required
 
@@ -329,13 +347,16 @@ src/app/admin/settings/
 
 **PUT /api/admin/settings/audible**
 - Updates Audible region
-- Body: `{ region: string }` (one of: us, ca, uk, au, in, es, fr)
-- No validation required
+- Body: `{ region: string, languageFilter?: boolean }` (any key of `AUDIBLE_REGIONS`, see [integrations/audible.md](integrations/audible.md#region-configuration)); non-boolean `languageFilter` → 400 before any write
+- Unknown region → 400 listing valid codes; success clears config cache, re-inits AudibleService, queues `audible_refresh` (job errors logged, not returned)
 
 **PUT /api/admin/settings/prowlarr/indexers**
-- Updates indexer configuration (enabled, priority, seeding time, RSS)
+- Updates indexer configuration (enabled, priority, RSS, categories, seeding time, ratio limit, remove-after-processing)
 - No test required if URL/API key unchanged
-- Saves only enabled indexers to database
+- Saves only enabled indexers to database, each normalized by `toSavedIndexerConfig()`
+- Body: `{ indexers: [...], flagConfigs?, allowEmpty? }`; body not JSON or `indexers` not an array → 400
+- Torrent `seedingTimeMinutes` / `ratioLimit` (usenet not checked, discarded): missing ok (→ 0), else finite number ≥ 0 → else 400 `<name>: <field> must be a number of 0 or more` (`invalidIndexerLimit()`); nothing saved
+- Empty list while indexers are saved and `allowEmpty !== true` → 409 (nothing saved, flags included). The settings page sends `allowEmpty: true` only for a confirmed connection-change clear or when the admin removed every loaded indexer
 
 **GET /api/admin/settings/indexer-options**
 - Returns `{ skipUnreleased: boolean }`
@@ -366,7 +387,7 @@ src/app/admin/settings/
 **BookDate Endpoints:**
 - GET /api/bookdate/config - Get global BookDate configuration (API key excluded, admin only)
 - POST /api/bookdate/config - Save/update global BookDate configuration (admin only)
-- POST /api/bookdate/test-connection - Test AI provider connection and fetch available models
+- POST /api/bookdate/test-connection - Test AI provider connection and fetch available models (requires admin after setup)
 - DELETE /api/bookdate/swipes - Clear ALL users' swipe history and cached recommendations (admin only)
 - GET /api/bookdate/preferences - Get user's preferences (libraryScope, customPrompt)
 - PUT /api/bookdate/preferences - Update user's preferences (all authenticated users)
@@ -429,6 +450,23 @@ src/app/admin/settings/
   - Button text adapts: "Test Connection" vs "Refresh Indexers"
 - Behavior: Natural workflow - see current settings, modify indexers, save immediately
 
+**4. Indexer Ratio Limit Reset on Save (#319, #282)**
+- Issue: torrent indexer Ratio Limit showed `0` after a page reload; saving anything on the Indexers tab wrote `ratioLimit: 0` for every torrent indexer, so seeding cleanup removed torrents on seeding time alone
+- Cause: `fetchIndexers()` in `src/app/admin/settings/page.tsx` rebuilt each indexer by hand and left out `ratioLimit`; the GET and PUT routes kept their own copies of the same field list
+- Fix: one mapping, `toSavedIndexerConfig()` (`src/lib/utils/indexer-config.ts`), used by the page, GET and PUT, and setup completion (`POST /api/setup/complete`); round trip covered by `tests/app/admin-settings-indexer-roundtrip.test.tsx`
+- Upgrade note: ratio limits already reset to `0` by this bug cannot be recovered; re-enter them per indexer (Settings → Indexers → Edit) and save
+
+**5. Indexer Settings Wiped When Prowlarr Was Unreachable**
+- Issue: GET indexers failed → Indexers tab showed an empty list → any save on that tab PUT `[]`, wiping `prowlarr_indexers` and `indexer_flag_config`
+- Fix (`useConfiguredIndexers`, `src/app/admin/settings/lib/useConfiguredIndexers.ts`):
+  - `indexersLoaded`: true after a successful GET (incl. via Test Connection or Fetch Indexers) or a confirmed connection-change clear; a later failed refresh keeps it and the edits
+  - `savePlan`: PUT indexers/flags only when loaded AND changed (or cleared); `allowEmpty` only for a clear or "removed every loaded indexer". A Prowlarr returning 200 with no indexers + an unrelated save → no PUT
+  - Not loaded: add/edit/remove and flag rules are disabled with a note (`IndexerManagement` `lockedReason`, fieldsets); save stores URL/key/options only and says so; after saving a changed connection the list is fetched again
+  - Connection-change confirm also appears when the list was not loaded (`useIndexersSettings`: `count > 0 || !indexersLoaded`). Not loaded → extra choice "Keep saved indexers" (same Prowlarr at a new address): tests without clearing; after saving, the list is loaded from the new address. "Continue" = different instance: clears indexers
+  - Flag rules are instance-independent: sent (`flagConfigs`) only when they were loaded (`savePlan.saveFlags`); a clear after a failed load leaves `indexer_flag_config` untouched (PUT without `flagConfigs` = unchanged). Flag editing stays locked until they load
+  - Saving while the list is unavailable (or still loading) reports success and says the saved indexers were left as they are
+  - PUT refuses an empty list over saved indexers without `allowEmpty` (protects older open tabs)
+
 ## Notifications
 
 **Purpose:** Configure notification backends to receive alerts for audiobook request events.
@@ -451,6 +489,7 @@ src/app/admin/settings/
 - Enable/disable toggle
 - Test button (sends sample notification)
 - Password masking for sensitive values
+- Field help text from provider `configFields[].helpText`; Apprise Tag: `{user}` = requester's tag-safe username, Config Key only (see notifications.md)
 
 **Event Types:**
 - Request Pending Approval - Admin approval required

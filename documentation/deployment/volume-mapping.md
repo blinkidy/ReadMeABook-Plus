@@ -87,6 +87,7 @@ readmeabook:
    - Request an audiobook
    - Check RMAB logs for path information
    - Look for `organizePath` in logs — should show a valid path
+   - A `warn` that qBittorrent "didn't move it from ... to the save path" means qBittorrent finished in its incomplete folder and couldn't move the files: make RMAB's download directory (after remote path mapping) writable by qBittorrent ([qbittorrent.md](../phase3/qbittorrent.md#completion--relocation-grace))
 
 ---
 
@@ -114,6 +115,22 @@ services:
 Files will be found correctly because all paths align.
 
 ---
+
+## Usenet Categories RMAB Did Not Create
+
+- Picking a SABnzbd/NZBGet category that already exists (another app's) means RMAB never changes it: jobs land in **that category's folder**, with its settings (sorter, post-processing script)
+- RMAB imports from the path the client reports, and takes every audio file in it, so that folder must be visible to RMAB at the same path (or through remote path mapping). Otherwise the job log shows `Organization failed: ENOENT: no such file or directory, stat '<path>'` and, after the import retries, the request is left at `warn` with `File organization failed: ENOENT: no such file or directory, stat '<path>'. Max retries (N) exceeded. Manual retry available.` (the release is then blocklisted as "Organize failed")
+- After import, cleanup removes only the imported files there, never the folder's other contents, and nothing at all when the job has no folder of its own (it reports the category's folder itself) or the folders can't be worked out as absolute paths (SABnzbd's default relative `complete_dir`)
+- qBittorrent is different: a shared category's torrents still download to RMAB's folder (Manual mode)
+
+## Hard Links (Audiobookshelf File placement, #68)
+
+- Hard links need the download and media folders on **one filesystem, seen through one mount**: mount a shared parent (e.g. `/data` holding `/data/downloads` and `/data/media`) rather than two separate volumes. Two bind mounts of the same disk still return EXDEV
+- Separate ZFS datasets, btrfs subvolumes and Unraid pools are separate filesystems: EXDEV
+- RMAB (PUID) must own the download files or they must be group-writable; otherwise the kernel's `protected_hardlinks` refuses (EPERM)
+- Audiobookshelf's library folder must not contain the downloads (a download inside `media_dir` is never linked)
+- A post-import category move in the download client to another filesystem copies the data and undoes the saving
+- Details and refusal words → [features/library-placement.md](../features/library-placement.md)
 
 ## Remote Path Mapping (Advanced)
 

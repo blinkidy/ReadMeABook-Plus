@@ -1,20 +1,31 @@
 /**
  * Component: Request Creator Service
- * Documentation: documentation/backend/services/requests.md
+ * Documentation: documentation/backend/services/goodreads-sync.md
  *
- * Shared request-creation logic used by both the API route and Goodreads sync.
- * Encapsulates: duplicate detection, library check, Audnexus enrichment,
+ * Shared request-creation logic used by the API route, Discord `/request` and the automatic callers (shelf sync,
+ * watched lists: `automatic: true`).
+ * Encapsulates: duplicate detection, library check, Audnexus enrichment (the book's title and author
+ * come from the looked-up metadata; the caller's values only fill a new book the lookup knows nothing of),
  * audiobook record creation, approval flow, notification queuing, and search job triggering.
+ * Cover: a user's request takes the looked-up cover, else a sent one only on an Audible image host or a
+ * cached thumbnail (coverForRequestedBook); automatic callers store the cover they found (sanitized).
+ * Access request (#624, library-access.service): a manual request for a book in the library while ABS requester
+ * tags are on; no search, no release gate; auto-approval grants it at once (request-approval-access).
  */
 
 import { prisma } from '@/lib/db';
 import { getJobQueueService } from '@/lib/services/job-queue.service';
-import { getConfigService } from '@/lib/services/config.service';
 import { findBookOrbitMatch } from '@/lib/utils/audiobook-matcher';
-import { getAudibleService } from '@/lib/integrations/audible.service';
 import { RMABLogger } from '@/lib/utils/logger';
-import { shouldSkipAutoSearch } from '@/lib/utils/release-date';
+import { shouldWaitForRelease } from '@/lib/services/release-gate';
 import { seedAsin, getSiblingAsins } from '@/lib/services/works.service';
+import { isLibraryCoverSource, sanitizeCoverArtUrl } from '@/lib/utils/cover-art-url';
+import { createRequestReplacing, RE_REQUESTABLE_STATUSES, RequestAlreadyReplacedError } from '@/lib/services/request-rerequest';
+import { decideAutoReRequest, removedFromLibrarySkip, type AutoReRequestGo } from '@/lib/services/auto-rerequest';
+import { coverForRequestedBook, detailsForNewBook, lookedUpTitleAuthorUpdates, lookUpBookDetails, type BookDetailsSource } from '@/lib/services/request-book-details';
+import { resolveAutoApprove } from '@/lib/utils/permissions';
+import { accessRequestRefusal, ALREADY_AVAILABLE, grantable, libraryHolding } from '@/lib/services/library-access.service';
+import { grantAccessRequest } from '@/lib/services/request-approval-access';
 
 const logger = RMABLogger.create('RequestCreator');
 
@@ -34,11 +45,19 @@ export interface CreateRequestOptions {
   bypassIgnore?: boolean;
   /** Request media type. EPUB maps to the existing first-class ebook request pipeline. */
   mediaType?: 'audiobook' | 'epub';
+  /**
+   * Shelf sync and watched lists: never replace a cancelled request, back off on failures (auto-rerequest.ts);
+   * the cover they pass is stored as found (sanitized) rather than through coverForRequestedBook
+   */
+  automatic?: boolean;
+  /** Mark the request Explicit (#542); a re-request keeps the replaced request's mark either way */
+  explicit?: boolean;
 }
 
 export type CreateRequestResult =
-  | { success: true; request: any }
-  | { success: false; reason: 'already_available' | 'being_processed' | 'duplicate' | 'user_not_found' | 'ignored'; message: string };
+  /** `accessTagged`: set for a granted access request (true: the requester's tag is on the ABS item). */
+  | { success: true; request: any; accessTagged?: boolean }
+  | { success: false; reason: 'already_available' | 'access_unavailable' | 'being_processed' | 'duplicate' | 'user_not_found' | 'ignored' | 'cancelled_by_user' | 'retry_not_due' | 'removed_from_library'; message: string };
 
 /**
  * Create a request for a user, with full duplicate detection, library checks,
@@ -49,9 +68,11 @@ export async function createRequestForUser(
   audiobook: CreateRequestInput,
   options: CreateRequestOptions = {}
 ): Promise<CreateRequestResult> {
-  const { skipAutoSearch = false, bypassIgnore = false, mediaType = 'audiobook' } = options;
+  const { skipAutoSearch = false, bypassIgnore = false, automatic = false, mediaType = 'audiobook' } = options;
+
   const requestType = mediaType === 'epub' ? 'ebook' : 'audiobook';
   const asin = audiobook.asin?.trim() || null;
+  let accessRequest = false;
 
   if (requestType === 'audiobook') {
     if (!asin) {
@@ -65,41 +86,29 @@ export async function createRequestForUser(
         type: 'audiobook',
         status: { in: ['downloaded', 'available'] },
         deletedAt: null,
+        accessRequest: false, // an access request never holds the book (#624)
       },
     });
 
-    if (existingActiveRequest) {
-      const status = existingActiveRequest.status;
-      return {
-        success: false,
-        reason: status === 'available' ? 'already_available' : 'being_processed',
-        message: status === 'available'
-          ? 'This audiobook is already available in your library'
-          : 'This audiobook is being processed and will be available soon',
-      };
+    if (existingActiveRequest && existingActiveRequest.status !== 'available') {
+      return { success: false, reason: 'being_processed', message: 'This audiobook is being processed and will be available soon' };
     }
 
-    // Check if audiobook is already in the audio library. BookOrbit ebook
-    // matches are intentionally excluded so ebook-only ownership can still
-    // request the audiobook.
-    const audioLibraryMatch = await prisma.plexLibrary.findFirst({
-      where: {
-        plexLibraryId: { not: 'bookorbit' },
-        OR: [
-          { asin },
-          { plexGuid: { contains: asin } },
-        ],
-      },
-      select: { plexGuid: true },
-    });
+    // A book removed from the library comes back only through a manual request (#214)
+    const removedSkip = automatic && !existingActiveRequest ? await removedFromLibrarySkip(asin) : null;
+    if (removedSkip) return removedSkip;
 
-    if (audioLibraryMatch) {
-      return {
-        success: false,
-        reason: 'already_available',
-        message: 'This audiobook is already available in your library',
-      };
+    // Already in the library (an available request, or a library match): refused, or an access request
+    const holding = await libraryHolding(
+      { asin, title: audiobook.title, author: audiobook.author, narrator: audiobook.narrator },
+      Boolean(existingActiveRequest)
+    );
+    if (holding) {
+      // Only an exact ASIN match (or a request row) makes an access request; a looser match gets main's answer
+      const refusal = automatic || !grantable(holding) ? ALREADY_AVAILABLE : await accessRequestRefusal(userId, asin);
+      if (refusal) return refusal;
     }
+    accessRequest = holding !== null;
 
     // Check per-user ignore list (skipped for manual requests via bypassIgnore)
     if (!bypassIgnore) {
@@ -154,7 +163,8 @@ export async function createRequestForUser(
     }
   }
 
-  // Fetch full details from Audnexus for year/series/releaseDate (Audible-sourced books only)
+  // Fetch full details from Audnexus (Audible catalog fallback) for title/author/year/series/releaseDate
+  let lookedUp: BookDetailsSource | null = null;
   let year: number | undefined;
   let series: string | undefined;
   let seriesPart: string | undefined;
@@ -162,8 +172,8 @@ export async function createRequestForUser(
   let releaseDate: Date | null = null;
   if (asin) {
     try {
-      const audibleService = getAudibleService();
-      const audnexusData = await audibleService.getAudiobookDetails(asin);
+      const audnexusData = await lookUpBookDetails(asin);
+      lookedUp = audnexusData;
 
       if (audnexusData?.releaseDate) {
         try {
@@ -187,6 +197,11 @@ export async function createRequestForUser(
     }
   }
 
+  // Cover: a user's request takes the looked-up cover, else a sent Audible image (or cached thumbnail), else none
+  const safeCoverArtUrl = automatic || !asin
+    ? sanitizeCoverArtUrl(audiobook.coverArtUrl)
+    : coverForRequestedBook(lookedUp, audiobook.coverArtUrl);
+
   // Find or create audiobook record. Books with no ASIN are matched by
   // exact title+author instead, since there's nothing else to key on.
   let audiobookRecord = asin
@@ -203,11 +218,8 @@ export async function createRequestForUser(
     audiobookRecord = await prisma.audiobook.create({
       data: {
         audibleAsin: asin,
-        title: audiobook.title,
-        author: audiobook.author,
-        narrator: audiobook.narrator,
-        description: audiobook.description,
-        coverArtUrl: audiobook.coverArtUrl,
+        ...detailsForNewBook(lookedUp, audiobook),
+        coverArtUrl: safeCoverArtUrl,
         year,
         series,
         seriesPart,
@@ -217,11 +229,14 @@ export async function createRequestForUser(
     });
     logger.debug(`Created audiobook ${audiobookRecord.id} for ${asin ? `ASIN ${asin}` : 'title/author (no ASIN)'}`);
   } else {
-    // Update existing record with clean metadata (e.g. Audnexus title replacing Goodreads title)
-    const updates: Record<string, any> = {};
-    if (audiobook.title && audiobook.title !== audiobookRecord.title) updates.title = audiobook.title;
-    if (audiobook.author && audiobook.author !== audiobookRecord.author) updates.author = audiobook.author;
-    if (audiobook.coverArtUrl && !audiobookRecord.coverArtUrl) updates.coverArtUrl = audiobook.coverArtUrl;
+    // Update existing record with clean metadata (e.g. Audnexus title replacing Goodreads title);
+    // the saved title and author change only to looked-up values, never to the caller's
+    const updates: Record<string, any> = { ...lookedUpTitleAuthorUpdates(lookedUp, audiobookRecord) };
+    // Fill a missing cover, or upgrade one the library can't use (e.g. a shelf-sync fallback) to one it can
+    const existingCover = sanitizeCoverArtUrl(audiobookRecord.coverArtUrl);
+    if (safeCoverArtUrl && (!existingCover || (!isLibraryCoverSource(existingCover) && isLibraryCoverSource(safeCoverArtUrl)))) {
+      updates.coverArtUrl = safeCoverArtUrl;
+    }
     if (year) updates.year = year;
     if (series) updates.series = series;
     if (seriesPart) updates.seriesPart = seriesPart;
@@ -257,9 +272,12 @@ export async function createRequestForUser(
     },
   });
 
+  // A failed/warn/cancelled request is replaced by the new one (atomically, below),
+  // keeping its blocklist; it is not touched until the new request is created
+  let replacesRequest: { id: string; customSearchTerms: string | null; explicit: boolean } | null = null;
+  let autoReRequest: AutoReRequestGo | undefined; // set only by automatic callers; user requests start at count 0
   if (existingRequest) {
-    const canReRequest = ['failed', 'warn', 'cancelled'].includes(existingRequest.status);
-    if (!canReRequest) {
+    if (!RE_REQUESTABLE_STATUSES.includes(existingRequest.status)) {
       return {
         success: false,
         reason: 'duplicate',
@@ -268,9 +286,12 @@ export async function createRequestForUser(
           : 'You have already requested this audiobook',
       };
     }
-    // Delete existing failed/warn/cancelled request
-    logger.debug(`Deleting existing ${existingRequest.status} request ${existingRequest.id} to allow re-request`);
-    await prisma.request.delete({ where: { id: existingRequest.id } });
+    if (automatic) {
+      const decision = await decideAutoReRequest(existingRequest, audiobookRecord.title);
+      if (decision.skip) return decision.skip;
+      autoReRequest = decision;
+    }
+    replacesRequest = { id: existingRequest.id, customSearchTerms: existingRequest.customSearchTerms ?? null, explicit: existingRequest.explicit === true };
   }
 
   // Check ANY user's active request for same audiobook (avoid duplicate processing)
@@ -278,12 +299,14 @@ export async function createRequestForUser(
     where: {
       audiobookId: audiobookRecord.id,
       type: requestType,
+      accessRequest: false,
       status: { notIn: ['failed', 'warn', 'cancelled', 'available', 'downloaded'] },
       deletedAt: null,
     },
   });
 
-  if (anyActiveRequest && anyActiveRequest.userId !== userId) {
+  // Another user's request never blocks an access request (the book is already here)
+  if (anyActiveRequest && anyActiveRequest.userId !== userId && !accessRequest) {
     return {
       success: false,
       reason: 'being_processed',
@@ -293,8 +316,6 @@ export async function createRequestForUser(
     };
   }
 
-  // Determine if approval is needed
-  let needsApproval = false;
   let shouldTriggerSearch = !skipAutoSearch;
 
   const user = await prisma.user.findUnique({
@@ -306,37 +327,14 @@ export async function createRequestForUser(
     return { success: false, reason: 'user_not_found', message: 'User not found' };
   }
 
-  if (user.role === 'admin') {
-    needsApproval = false;
-  } else {
-    if (user.autoApproveRequests === true) {
-      needsApproval = false;
-    } else if (user.autoApproveRequests === false) {
-      needsApproval = true;
-    } else {
-      const globalConfig = await prisma.configuration.findUnique({
-        where: { key: 'auto_approve_requests' },
-      });
-      const globalAutoApprove = globalConfig === null ? true : globalConfig.value === 'true';
-      needsApproval = !globalAutoApprove;
-    }
-  }
+  const needsApproval = !(await resolveAutoApprove(user.role, user.autoApproveRequests));
 
-  // Evaluate release-date gate (skip-unreleased-auto-search)
-  let releaseGateSkip = false;
-  if (requestType === 'audiobook' && !needsApproval && !skipAutoSearch) {
-    try {
-      const configService = getConfigService();
-      const skipUnreleasedSetting = (await configService.get('indexer.skip_unreleased')) !== 'false';
-      const gate = shouldSkipAutoSearch({ releaseDate }, skipUnreleasedSetting);
-      releaseGateSkip = gate.skip;
-    } catch (error) {
-      logger.warn(`Failed to evaluate release-date gate: ${error instanceof Error ? error.message : 'Unknown error'}`);
-    }
-  }
+  // Evaluate release-date gate (skip-unreleased-auto-search); admin approval applies the same check
+  const releaseGateSkip = requestType === 'audiobook' && !needsApproval && !skipAutoSearch && !accessRequest && await shouldWaitForRelease(releaseDate);
 
   let initialStatus: string;
-  if (needsApproval) {
+  if (needsApproval || accessRequest) {
+    // An access request waits here even when auto-approved: it is granted right after creation
     initialStatus = 'awaiting_approval';
     shouldTriggerSearch = false;
   } else if (skipAutoSearch) {
@@ -348,21 +346,43 @@ export async function createRequestForUser(
     initialStatus = 'pending';
   }
 
-  // Create request
-  const newRequest = await prisma.request.create({
-    data: {
-      userId,
-      audiobookId: audiobookRecord.id,
-      status: initialStatus,
-      type: requestType,
-      progress: 0,
-      releaseDate,
-    },
-    include: {
-      audiobook: true,
-      user: { select: { id: true, plexUsername: true } },
-    },
-  });
+  // Create the request (replacing a failed one keeps its blocklist and search terms)
+  let newRequest;
+  try {
+    newRequest = await createRequestReplacing(
+      {
+        data: {
+          userId,
+          audiobookId: audiobookRecord.id,
+          status: initialStatus,
+          type: requestType,
+          progress: 0,
+          releaseDate,
+          // Only an admin clears a mark (#542): a re-request can add one, never drop one.
+          // An access request never carries the mark (it would flag a shared library book)
+          explicit: !accessRequest && (options.explicit === true || replacesRequest?.explicit === true),
+          ...(accessRequest && { accessRequest: true }),
+          ...(replacesRequest?.customSearchTerms && { customSearchTerms: replacesRequest.customSearchTerms }),
+          ...(autoReRequest && { autoRerequestCount: autoReRequest.nextCount }),
+        },
+        include: {
+          audiobook: true,
+          user: { select: { id: true, plexUsername: true } },
+        },
+      },
+      replacesRequest?.id ?? null
+    );
+  } catch (error) {
+    if (error instanceof RequestAlreadyReplacedError) {
+      logger.info(`Request ${error.requestId} was re-requested concurrently; not creating a second request`);
+      return { success: false, reason: 'duplicate', message: 'You have already requested this audiobook' };
+    }
+    throw error;
+  }
+  if (replacesRequest) {
+    logger.debug(`Replaced ${existingRequest?.status} request ${replacesRequest.id} with ${newRequest.id} (blocklist carried over)`);
+    if (autoReRequest) logger.info(`${autoReRequest.logLine} (new request ${newRequest.id})`);
+  }
 
   if (releaseGateSkip) {
     logger.info(`Skipped auto-search for unreleased book`, {
@@ -371,6 +391,17 @@ export async function createRequestForUser(
       audiobookTitle: audiobookRecord.title,
       releaseDate: releaseDate?.toISOString() ?? null,
     });
+  }
+
+  // Auto-approved access request: granted now. If the book left the library meanwhile, or the grant
+  // failed, it stays waiting (pending notification below) and an admin decides it, as for any request.
+  if (accessRequest && !needsApproval) {
+    try {
+      const grant = await grantAccessRequest(newRequest.id, logger);
+      if (grant.kind === 'granted') return { success: true, request: accessResponse(grant.request), accessTagged: grant.tagged };
+    } catch (error) {
+      logger.error(`Access request ${newRequest.id} not granted; it waits for approval`, { error: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   const jobQueue = getJobQueueService();
@@ -408,7 +439,13 @@ export async function createRequestForUser(
     }
   }
 
-  return { success: true, request: newRequest };
+  return { success: true, request: accessRequest ? accessResponse(newRequest) : newRequest };
+}
+
+/** An access request's response row: flagged, without the library book's stored path, hash or item id. */
+function accessResponse<R extends { audiobook?: object | null }>(request: R) {
+  const audiobook = request.audiobook && { ...request.audiobook, filePath: undefined, filesHash: undefined, absItemId: undefined };
+  return { ...request, accessRequest: true, audiobook };
 }
 
 /**

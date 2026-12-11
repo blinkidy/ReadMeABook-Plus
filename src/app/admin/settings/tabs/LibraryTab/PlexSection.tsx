@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
 import { Settings, PlexLibrary } from '../../lib/types';
 import { AUDIBLE_REGIONS } from '@/lib/types/audible';
+import { AudibleLanguageFilterOption } from './AudibleLanguageFilterOption';
 
 interface PlexSectionProps {
   settings: Settings;
@@ -196,9 +197,12 @@ export function PlexSection({
           </div>
         )}
         <p className="text-sm text-gray-500 dark:text-gray-400">
-          Select the Audible region that matches your metadata engine (Audnexus/Audible Agent)
-          configuration in Plex. This ensures accurate book matching and metadata.
+          Select the Audible region that matches your metadata engine (Audnexus)
+          configuration in Plex. This ensures accurate book matching and metadata. Your Plex
+          audiobook library must use the Audnexus agent: ReadMeABook matches books by the Audible
+          ID it adds.
         </p>
+        <AudibleLanguageFilterOption settings={settings} onChange={onChange} />
       </div>
 
       <div className="border-t border-gray-200 dark:border-gray-700 pt-6">

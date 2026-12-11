@@ -16,8 +16,8 @@ import { CardSizeControls } from '@/components/ui/CardSizeControls';
 interface SectionToolbarProps {
   hideAudiobookAvailable: boolean;
   onToggleHideAudiobookAvailable: (v: boolean) => void;
-  hideEbookAvailable: boolean;
-  onToggleHideEbookAvailable: (v: boolean) => void;
+  hideEbookAvailable?: boolean;
+  onToggleHideEbookAvailable?: (v: boolean) => void;
   squareCovers: boolean;
   onToggleSquareCovers: (v: boolean) => void;
   cardSize: number;
@@ -27,7 +27,7 @@ interface SectionToolbarProps {
 export function SectionToolbar({
   hideAudiobookAvailable,
   onToggleHideAudiobookAvailable,
-  hideEbookAvailable,
+  hideEbookAvailable = false,
   onToggleHideEbookAvailable,
   squareCovers,
   onToggleSquareCovers,
@@ -68,7 +68,7 @@ export function SectionToolbar({
       {/* Inline controls — visible at sm and above */}
       <div className="hidden sm:flex items-center gap-1">
         <HideAudiobookAvailableToggle enabled={hideAudiobookAvailable} onToggle={onToggleHideAudiobookAvailable} />
-        <HideEbookAvailableToggle enabled={hideEbookAvailable} onToggle={onToggleHideEbookAvailable} />
+        {onToggleHideEbookAvailable && <HideEbookAvailableToggle enabled={hideEbookAvailable} onToggle={onToggleHideEbookAvailable} />}
         <SquareCoversToggle enabled={squareCovers} onToggle={onToggleSquareCovers} />
         <CardSizeControls size={cardSize} onSizeChange={onCardSizeChange} />
       </div>
@@ -128,7 +128,7 @@ export function SectionToolbar({
             </button>
 
             {/* Hide Owned Ebooks */}
-            <button
+            {onToggleHideEbookAvailable && <button
               onClick={() => onToggleHideEbookAvailable(!hideEbookAvailable)}
               className="w-full flex items-center gap-3 px-3 py-2.5 text-sm hover:bg-gray-100 dark:hover:bg-gray-700/50 transition-colors"
             >
@@ -150,7 +150,7 @@ export function SectionToolbar({
               {hideEbookAvailable && (
                 <span className="ml-auto text-xs text-blue-600 dark:text-blue-400 font-medium">On</span>
               )}
-            </button>
+            </button>}
 
             {/* Square Covers */}
             <button

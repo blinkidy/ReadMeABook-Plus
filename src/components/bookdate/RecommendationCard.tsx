@@ -29,6 +29,8 @@ export function RecommendationCard({
   isAnimating = false,
   isDraggable = true,
 }: RecommendationCardProps) {
+  // A Prisma Decimal rating arrives as a string ("4.50", "0.00"); NaN and 0 both hide the badge
+  const rating = Number(recommendation.rating ?? 0);
   const [showToast, setShowToast] = useState(false);
   const [coverError, setCoverError] = useState(false);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
@@ -281,11 +283,11 @@ export function RecommendationCard({
               Narrated by {recommendation.narrator}
             </p>
           )}
-          {recommendation.rating && (
+          {rating > 0 && (
             <div className="flex items-center mb-2">
               <span className="text-yellow-500 text-lg md:text-xl">⭐</span>
               <span className="ml-2 text-base md:text-lg font-semibold text-gray-700 dark:text-gray-300">
-                {Number(recommendation.rating).toFixed(1)}
+                {rating.toFixed(1)}
               </span>
             </div>
           )}
@@ -351,7 +353,7 @@ export function RecommendationCard({
 
       {/* Confirmation Toast */}
       {showToast && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
           <div className="bg-white dark:bg-gray-800 rounded-lg p-6 max-w-md w-full shadow-2xl">
             <h3 className="text-xl font-bold mb-4 text-gray-900 dark:text-white">
               Request "{recommendation.title}"?

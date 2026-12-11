@@ -16,8 +16,8 @@ Request → search_indexers → rank_results → download_torrent
 1. **search_indexers** - Search Prowlarr for torrents
 2. **rank_results** - Apply ranking algorithm, select best
 3. **download_torrent** - Add to download client (qBittorrent/Transmission/SABnzbd)
-4. **monitor_download** - Poll progress (10s intervals)
-5. **process_audiobook** - Organize files to media directory
+4. **monitor_download** - Poll progress (10s intervals); stops polling a cancelled/deleted request. Search, download, monitor and import skip a cancelled request at their guarded writes (list: [jobs.md](../backend/services/jobs.md)); the download stays in the client
+5. **process_audiobook** - Organize files to media directory (`organize_files` on its own queue, two at a time; the audiobook claim refuses a request already `downloaded`/`available` unless this same job claimed it on an earlier run that did not finish (#679), no second import is queued while one waits: [jobs.md](../backend/services/jobs.md#import-queue-629))
 6. **update_plex** - Trigger scan, fuzzy match
 
 Automatic searches keep the ranked candidate list. If Prowlarr returns HTTP `429` or `5xx` while grabbing the selected release, `download_torrent` attributes the error to the indexer/source and falls through to the next release. When all candidates have temporary grab failures, Bull retries the job with backoff.
@@ -45,6 +45,7 @@ Automatic searches keep the ranked candidate list. If Prowlarr returns HTTP `429
 ## Related Docs
 
 - [Prowlarr](./prowlarr.md)
+- [Newznab server](./newznab.md)
 - [Download Clients](./download-clients.md) - Multi-client management, protocol routing
 - [qBittorrent](./qbittorrent.md)
 - [SABnzbd](./sabnzbd.md)

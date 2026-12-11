@@ -9,12 +9,16 @@ import { prisma } from '@/lib/db';
 import { getProwlarrService } from '@/lib/integrations/prowlarr.service';
 import { rankTorrents } from '@/lib/utils/ranking-algorithm';
 import { groupIndexersByCategories, getGroupDescription } from '@/lib/utils/indexer-grouping';
+import { addGroupSearch, logSearchSummary, newSearchStats, recordFailure, searchFailureSummary } from '@/lib/utils/indexer-search-failures';
 import { getLanguageForRegion } from '@/lib/constants/language-config';
 import type { AudibleRegion } from '@/lib/types/audible';
 import { RMABLogger } from '@/lib/utils/logger';
-import { resolveInteractiveSearchAccess } from '@/lib/utils/permissions';
 import { cleanIndexerSearchTitle } from '@/lib/utils/search-title';
 import { AUDIO_CODEC_PENALTY_KEY, parseAudioCodecPenalty } from '@/lib/utils/audio-codec';
+import { denyWithoutInteractiveSearchAccess } from '@/lib/middleware/interactive-search-access';
+import { stripProwlarrKeyFromResults } from '@/lib/services/download-selection-guard';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { refuseAccessRequest } from '@/lib/services/access-request-guard';
 
 const logger = RMABLogger.create('API.InteractiveSearch');
 const MAX_RANKED_RESULTS = 100;
@@ -42,14 +46,17 @@ export async function POST(
       // Parse optional request body
       let customTitle: string | undefined;
       try {
-        const body = await req.json();
+        const bodyResult = await readJsonBody(req);
+        if (!bodyResult.ok) return bodyResult.response;
+        const body = bodyResult.data;
         customTitle = body.customTitle;
       } catch (e) {
         // No body or invalid JSON - that's okay, customTitle will be undefined
       }
 
-      const requestRecord = await prisma.request.findUnique({
-        where: { id },
+      // A deleted request answers 404 for everyone
+      const requestRecord = await prisma.request.findFirst({
+        where: { id, deletedAt: null },
         include: {
           audiobook: true,
         },
@@ -70,6 +77,10 @@ export async function POST(
         );
       }
 
+      // An access request (#624) is never searched, downloaded or imported, in any status, for any role
+      const accessRefusal = await refuseAccessRequest(id);
+      if (accessRefusal) return accessRefusal;
+
       // Check if request is awaiting approval (admins can still search to override the user's selection)
       if (requestRecord.status === 'awaiting_approval' && req.user.role !== 'admin') {
         return NextResponse.json(
@@ -78,17 +89,17 @@ export async function POST(
         );
       }
 
-      // Check interactive search access permission
-      const callingUser = await prisma.user.findUnique({
-        where: { id: req.user.id },
-        select: { role: true, interactiveSearchAccess: true },
-      });
-      if (!callingUser || !(await resolveInteractiveSearchAccess(callingUser.role, callingUser.interactiveSearchAccess))) {
+      // A denied request stays denied: only an admin can search releases for it
+      if (requestRecord.status === 'denied' && req.user.role !== 'admin') {
         return NextResponse.json(
-          { error: 'Forbidden', message: 'You do not have interactive search access. Contact your admin to enable this permission.' },
+          { error: 'RequestDenied', message: 'This request was denied by an admin. You cannot search for releases for it.' },
           { status: 403 }
         );
       }
+
+      // Check interactive search access permission
+      const accessDenied = await denyWithoutInteractiveSearchAccess(req.user.id);
+      if (accessDenied) return accessDenied;
 
       // Get enabled indexers from configuration
       const { getConfigService } = await import('@/lib/services/config.service');
@@ -148,24 +159,30 @@ export async function POST(
       // Search Prowlarr for each group and combine results
       const prowlarr = await getProwlarrService();
       const allResults = [];
+      const searchStats = newSearchStats(); // failed searches are reported, not taken for "nothing found" (#522)
 
       for (let i = 0; i < groups.length; i++) {
         const group = groups[i];
         logger.debug(`Searching group ${i + 1}/${groups.length}: ${getGroupDescription(group)}`);
+        const groupStats = newSearchStats();
 
         try {
           const groupResults = await prowlarr.searchWithVariations(searchTitle, searchAuthor, {
             categories: group.categories,
             indexerIds: group.indexerIds,
-          });
+          }, { exactTitle: Boolean(customTitle || requestRecord.customSearchTerms) }, groupStats); // custom terms: sent as given (#316)
 
           logger.debug(`Group ${i + 1} returned ${groupResults.length} results`);
           allResults.push(...groupResults);
         } catch (error) {
           logger.error(`Group ${i + 1} search failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+          recordFailure(groupStats, '(whole group)', error);
           // Continue with other groups even if one fails
         }
+        addGroupSearch(searchStats, groupStats, getGroupDescription(group), logger);
       }
+      logSearchSummary(logger, searchStats);
+      const searchFailures = searchFailureSummary(searchStats);
 
       const results = allResults;
       logger.info(`Found ${results.length} total results from ${groups.length} group${groups.length > 1 ? 's' : ''}`, { requestId: id });
@@ -173,6 +190,7 @@ export async function POST(
       if (results.length === 0) {
         return NextResponse.json({
           success: true,
+          searchFailures,
           results: [],
           truncated: false,
           rawCount: 0,
@@ -268,7 +286,8 @@ export async function POST(
 
       return NextResponse.json({
         success: true,
-        results: resultsWithRank,
+        searchFailures,
+        results: await stripProwlarrKeyFromResults(resultsWithRank),
         truncated,
         rawCount: results.length,
         message: limitedRankedResults.length > 0

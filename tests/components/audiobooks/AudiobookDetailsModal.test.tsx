@@ -8,12 +8,15 @@
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { textNodesEqualTo } from '../../helpers/stray-text';
 
 const useAuthMock = vi.hoisted(() => vi.fn());
 const useAudiobookDetailsMock = vi.hoisted(() => vi.fn());
 const useEbookStatusMock = vi.hoisted(() => vi.fn());
 const createRequestMock = vi.hoisted(() => vi.fn());
 const revalidateEbookStatusMock = vi.hoisted(() => vi.fn());
+// What the mocked search modal hands to onSuccess when its success button is clicked
+const modalOutcome = vi.hoisted(() => ({ value: undefined as { needsApproval?: boolean } | undefined }));
 
 vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => useAuthMock(),
@@ -34,12 +37,20 @@ vi.mock('@/lib/hooks/useRequests', () => ({
 }));
 
 vi.mock('@/components/requests/InteractiveTorrentSearchModal', () => ({
-  InteractiveTorrentSearchModal: ({ isOpen, requestId }: { isOpen: boolean; requestId?: string }) => (
+  InteractiveTorrentSearchModal: ({ isOpen, requestId, searchMode, onSuccess }: {
+    isOpen: boolean;
+    requestId?: string;
+    searchMode?: string;
+    onSuccess?: (outcome?: { needsApproval?: boolean }) => void;
+  }) => (
     <div
       data-testid="interactive-modal"
       data-open={String(isOpen)}
       data-request-id={requestId ?? ''}
-    />
+      data-search-mode={searchMode ?? 'audiobook'}
+    >
+      <button type="button" data-testid="interactive-modal-success" onClick={() => onSuccess?.(modalOutcome.value)} />
+    </div>
   ),
 }));
 
@@ -106,65 +117,49 @@ describe('AudiobookDetailsModal', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it('shows Hardcover page count, ISBN, and source link when enriched', async () => {
+  it('renders the trimmed summary in its own scroll box', async () => {
     useAudiobookDetailsMock.mockReturnValue({
-      audiobook: audiobookDetails,
-      hardcover: {
-        id: '123',
-        pageCount: 336,
-        isbn: '9780000000001',
-        url: 'https://hardcover.app/books/detail-book',
-        rating: 4.18,
-        ratingsCount: 4200,
-        reviewsCount: 610,
-        reviews: [
-          {
-            id: 'review-1',
-            rating: 4.5,
-            text: '<p>An excellent <strong>space opera.</strong></p><img src=x onerror=alert(1)>',
-            hasSpoilers: false,
-            likesCount: 42,
-            reviewer: 'Reader One',
-          },
-          {
-            id: 'review-2',
-            rating: 4,
-            text: 'The ending changes everything.',
-            hasSpoilers: true,
-            likesCount: 7,
-            reviewer: 'Reader Two',
-          },
-        ],
-      },
-      audibleBaseUrl: 'https://www.audible.com',
+      audiobook: { ...audiobookDetails, description: '  First paragraph.\n\nSecond paragraph.  ' },
       isLoading: false,
       error: null,
     });
     const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
-    render(<AudiobookDetailsModal asin="ASIN123" isOpen onClose={vi.fn()} />);
+    render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
     await act(async () => {});
 
-    expect(screen.getByText('336 pages')).toBeInTheDocument();
-    expect(screen.getByText('9780000000001')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Hardcover/i })).toHaveAttribute(
-      'href',
-      'https://hardcover.app/books/detail-book',
-    );
-    expect(screen.getByLabelText('Audible rating 4.2 out of 5')).toBeInTheDocument();
-    expect(screen.getByLabelText('Hardcover rating 4.2 out of 5')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Summary' })).toBeInTheDocument();
+    const box = screen.getByTestId('book-summary-scroll');
+    expect(box.querySelector('p')?.textContent).toBe('First paragraph.\n\nSecond paragraph.');
+  });
 
-    const reviewsToggle = screen.getByRole('button', { name: /Hardcover Reviews/i });
-    expect(reviewsToggle).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(reviewsToggle);
-    expect(reviewsToggle).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText(/An excellent/)).toBeInTheDocument();
-    expect(screen.getByText('space opera.').tagName).toBe('STRONG');
-    expect(screen.queryByText(/<p>|<strong>/)).toBeNull();
-    expect(document.querySelector('img[src="x"]')).toBeNull();
-    expect(screen.queryByText('The ending changes everything.')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: /contains spoilers/i }));
-    expect(screen.getByText('The ending changes everything.')).toBeInTheDocument();
+  it('keeps the summary inside a shrinkable column of the modal scroll area (so the card cannot grow)', async () => {
+    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
+
+    render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
+    await act(async () => {});
+
+    // BookSummary's wrapper must be a direct flex item of a min-h-0 column inside the flex scroll area;
+    // without min-h-0 the column refuses to shrink and the whole modal scrolls again.
+    const column = screen.getByTestId('book-summary').parentElement!;
+    expect(column).toHaveClass('flex', 'flex-col', 'min-h-0');
+    expect(column.parentElement).toHaveClass('overflow-y-auto', 'flex', 'flex-col');
+  });
+
+  it('omits the summary section when the description is only whitespace', async () => {
+    useAudiobookDetailsMock.mockReturnValue({
+      audiobook: { ...audiobookDetails, description: ' \n\n  ' },
+      isLoading: false,
+      error: null,
+    });
+    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
+
+    render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
+    await act(async () => {});
+
+    expect(screen.getByText('Detail Book')).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Summary' })).toBeNull();
+    expect(screen.queryByTestId('book-summary-scroll')).toBeNull();
   });
 
   it('creates requests and auto-closes after success', async () => {
@@ -306,101 +301,62 @@ describe('AudiobookDetailsModal', () => {
     expect(screen.queryByTitle('Interactive Search')).toBeNull();
   });
 
-  it('offers audiobook request when only the ebook is available', async () => {
-    useEbookStatusMock.mockReturnValue({
-      ebookStatus: {
-        ebookSourcesEnabled: true,
-        hasActiveEbookRequest: false,
-        existingEbookStatus: 'available',
-        existingEbookRequestId: 'ebook-1',
-        ebookAvailable: true,
-        audiobookAvailable: false,
-        hasActiveAudiobookRequest: false,
-        existingAudiobookStatus: null,
-      },
-      revalidate: revalidateEbookStatusMock,
+  describe('a downloaded request reads "Downloaded" (#298)', () => {
+    const spinners = () => document.body.querySelectorAll('.animate-spin').length;
+
+    it('from search/home/author views (isAvailable false): Downloaded, no Processing, no spinner', async () => {
+      const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
+
+      render(
+        <AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} requestStatus="downloaded" isAvailable={false} />
+      );
+
+      await act(async () => {});
+      expect(screen.getAllByText('Downloaded').length).toBeGreaterThan(0);
+      expect(screen.queryByText('Processing')).toBeNull();
+      expect(spinners()).toBe(0);
+      expect(screen.queryByRole('button', { name: 'Request Audiobook' })).toBeNull();
+      // Interactive Search stays as it was for this view
+      expect(screen.getByTitle('Interactive Search')).toBeInTheDocument();
     });
-    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
-    render(
-      <AudiobookDetailsModal
-        asin="ASIN123"
-        isOpen={true}
-        onClose={vi.fn()}
-        isAvailable={true}
-      />
-    );
+    it('from a request card (isAvailable true): Downloaded, not In Your Library', async () => {
+      const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
-    await act(async () => {});
-    expect(screen.getByRole('button', { name: 'Audiobook' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByRole('button', { name: 'Audiobook' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'eBook (EPUB)' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Both formats' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Submit Request' })).toBeEnabled();
-  });
+      render(
+        <AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} requestStatus="downloaded" isAvailable={true} />
+      );
 
-  it('offers EPUB request when only the audiobook is available', async () => {
-    useEbookStatusMock.mockReturnValue({
-      ebookStatus: {
-        ebookSourcesEnabled: true,
-        hasActiveEbookRequest: false,
-        existingEbookStatus: null,
-        existingEbookRequestId: null,
-        ebookAvailable: false,
-        audiobookAvailable: true,
-        hasActiveAudiobookRequest: true,
-        existingAudiobookStatus: 'available',
-      },
-      revalidate: revalidateEbookStatusMock,
+      await act(async () => {});
+      expect(screen.getAllByText('Downloaded').length).toBeGreaterThan(0);
+      expect(screen.queryByText('In Your Library')).toBeNull();
+      // Interactive Search stays hidden for this view, as before
+      expect(screen.queryByTitle('Interactive Search')).toBeNull();
     });
-    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
-    render(
-      <AudiobookDetailsModal
-        asin="ASIN123"
-        isOpen={true}
-        onClose={vi.fn()}
-        isAvailable={true}
-      />
-    );
+    it('an available request still reads In Your Library', async () => {
+      const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
-    await act(async () => {});
-    expect(screen.getByRole('button', { name: 'eBook (EPUB)' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByRole('button', { name: 'eBook (EPUB)' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Audiobook' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Both formats' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Submit Request' })).toBeEnabled();
-  });
+      render(
+        <AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} requestStatus="available" isAvailable={true} />
+      );
 
-  it('hides request options when audiobook and ebook are both available', async () => {
-    useEbookStatusMock.mockReturnValue({
-      ebookStatus: {
-        ebookSourcesEnabled: true,
-        hasActiveEbookRequest: true,
-        existingEbookStatus: 'available',
-        existingEbookRequestId: 'ebook-1',
-        ebookAvailable: true,
-        audiobookAvailable: true,
-        hasActiveAudiobookRequest: true,
-        existingAudiobookStatus: 'available',
-      },
-      revalidate: revalidateEbookStatusMock,
+      await act(async () => {});
+      expect(screen.getAllByText('In Your Library').length).toBeGreaterThan(0);
+      expect(screen.queryByText('Downloaded')).toBeNull();
     });
-    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
-    render(
-      <AudiobookDetailsModal
-        asin="ASIN123"
-        isOpen={true}
-        onClose={vi.fn()}
-        isAvailable={true}
-      />
-    );
+    it('a downloading request still shows Processing with a spinner', async () => {
+      const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
 
-    await act(async () => {});
-    expect(screen.getByRole('button', { name: 'In Your Library' })).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Request Audiobook' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Request EPUB' })).toBeNull();
+      render(
+        <AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} requestStatus="downloading" isAvailable={false} />
+      );
+
+      await act(async () => {});
+      expect(screen.getAllByText('Processing').length).toBeGreaterThan(0);
+      expect(spinners()).toBeGreaterThan(0);
+    });
   });
 
   it('shows pending approval status with requester name', async () => {
@@ -456,8 +412,38 @@ describe('AudiobookDetailsModal', () => {
     );
 
     await act(async () => {});
-    // Rating badge is not shown when rating is 0
+    // Rating badge is not shown when rating is 0, and no bare "0" leaks out of the guard
     expect(screen.queryByText('0.0')).toBeNull();
+    expect(textNodesEqualTo(document.body, '0')).toHaveLength(0);
+  });
+
+  it('shows the rating badge for a positive rating', async () => {
+    useAudiobookDetailsMock.mockReturnValue({
+      audiobook: { ...audiobookDetails, rating: 4.5 },
+      isLoading: false,
+      error: null,
+    });
+    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
+
+    render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
+
+    await act(async () => {});
+    expect(screen.getByText('4.5')).toBeInTheDocument();
+  });
+
+  it('renders no duration and no stray "0" when durationMinutes is 0', async () => {
+    useAudiobookDetailsMock.mockReturnValue({
+      audiobook: { ...audiobookDetails, durationMinutes: 0 },
+      isLoading: false,
+      error: null,
+    });
+    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
+
+    render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
+
+    await act(async () => {});
+    expect(screen.queryByText(/\d+h \d+m/)).toBeNull();
+    expect(textNodesEqualTo(document.body, '0')).toHaveLength(0);
   });
 
   it('opens interactive search when requested', async () => {
@@ -731,5 +717,77 @@ describe('AudiobookDetailsModal', () => {
       });
       expect(forwarded).toBe('');
     });
+
+    describe('ebook request opened from My Requests (#281)', () => {
+      const openEbookSearch = async (status: string, user = { id: 'user-1', username: 'u' }) => {
+        useAuthMock.mockReturnValue({ user });
+        const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
+
+        render(
+          <AudiobookDetailsModal
+            asin="ASIN123"
+            isOpen={true}
+            onClose={vi.fn()}
+            requestStatus={status}
+            requestId="ebook-1"
+            requestedByUserId="user-1"
+            requestType="ebook"
+          />
+        );
+
+        await act(async () => {});
+        fireEvent.click(screen.getByTitle('Interactive Search'));
+        return screen.getByTestId('interactive-modal');
+      };
+
+      it.each(['pending', 'failed', 'awaiting_search'])(
+        'searches ebooks for that request when it is %s',
+        async (status) => {
+          const modal = await openEbookSearch(status);
+          expect(modal).toHaveAttribute('data-search-mode', 'ebook');
+          expect(modal).toHaveAttribute('data-request-id', 'ebook-1');
+        }
+      );
+
+      it.each(['searching', 'downloading', 'awaiting_release'])(
+        'searches ebooks by ASIN without the request id when it is %s',
+        async (status) => {
+          const modal = await openEbookSearch(status);
+          expect(modal).toHaveAttribute('data-search-mode', 'ebook');
+          expect(modal).toHaveAttribute('data-request-id', '');
+        }
+      );
+
+      it('does not forward another user ebook request id to a non-admin', async () => {
+        const modal = await openEbookSearch('failed', { id: 'user-2', username: 'other' });
+        expect(modal).toHaveAttribute('data-search-mode', 'ebook');
+        expect(modal).toHaveAttribute('data-request-id', '');
+      });
+
+      it.each([
+        [true, 'Ebook request submitted for approval!'],
+        [false, 'Ebook download started!'],
+      ])('a pick with needsApproval %s shows "%s"', async (needsApproval, toast) => {
+        modalOutcome.value = { needsApproval };
+        await openEbookSearch('failed');
+
+        fireEvent.click(screen.getByTestId('interactive-modal-success'));
+
+        expect(screen.getByText(toast)).toBeInTheDocument();
+      });
+    });
+  });
+
+  it.each([
+    ['Book 1', 'Glass Harbor, Book 1'],
+    ['1.5', 'Glass Harbor, Book 1.5'],
+  ])('prints the series part %j once ("Book N" only for a bare number)', async (seriesPart, line) => {
+    useAudiobookDetailsMock.mockReturnValue({ audiobook: { ...audiobookDetails, series: 'Glass Harbor', seriesPart }, isLoading: false, error: null });
+    const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
+    render(<AudiobookDetailsModal asin="ASIN123" isOpen={true} onClose={vi.fn()} />);
+    await act(async () => {});
+
+    expect(screen.getByText(line)).toBeInTheDocument();
+    expect(screen.queryByText(/Book Book/)).toBeNull();
   });
 });

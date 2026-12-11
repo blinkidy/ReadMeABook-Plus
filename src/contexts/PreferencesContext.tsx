@@ -24,6 +24,8 @@ interface PreferencesContextType {
   setHideAudiobookAvailable: (enabled: boolean) => void;
   hideEbookAvailable: boolean;
   setHideEbookAvailable: (enabled: boolean) => void;
+  /** True once the stored preferences have been read (pages that fetch by a preference wait for it). */
+  hydrated: boolean;
 }
 
 const PreferencesContext = createContext<PreferencesContextType | undefined>(undefined);
@@ -58,6 +60,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
   const [squareCovers, setSquareCoversState] = useState<boolean>(DEFAULT_PREFERENCES.squareCovers);
   const [hideAudiobookAvailable, setHideAudiobookAvailableState] = useState<boolean>(DEFAULT_PREFERENCES.hideAudiobookAvailable);
   const [hideEbookAvailable, setHideEbookAvailableState] = useState<boolean>(DEFAULT_PREFERENCES.hideEbookAvailable);
+  const [hydrated, setHydrated] = useState(false);
 
   // Load preferences from localStorage on mount
   useEffect(() => {
@@ -88,6 +91,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       setHideAudiobookAvailableState(DEFAULT_PREFERENCES.hideAudiobookAvailable);
       setHideEbookAvailableState(DEFAULT_PREFERENCES.hideEbookAvailable);
     }
+    setHydrated(true);
   }, []);
 
   // Update card size in state and localStorage
@@ -191,6 +195,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
 
   return (
     <PreferencesContext.Provider value={{
+      hydrated,
       cardSize,
       setCardSize,
       squareCovers,

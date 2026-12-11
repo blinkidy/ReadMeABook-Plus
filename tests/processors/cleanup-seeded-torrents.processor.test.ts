@@ -7,6 +7,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPrismaMock } from '../helpers/prisma';
 
 const prismaMock = createPrismaMock();
+// Cleanup uses the strict probe: the torrent is there, with this info
+const probeFound = (info: Record<string, unknown>) => vi.fn().mockResolvedValue({ found: true, info });
 const configMock = vi.hoisted(() => ({ get: vi.fn() }));
 
 const downloadClientManagerMock = vi.hoisted(() => ({
@@ -28,6 +30,8 @@ vi.mock('@/lib/services/download-client-manager.service', () => ({
 describe('processCleanupSeededTorrents', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Queries a test does not answer (soft-deleted holders, the cancelled-download pass) find nothing
+    prismaMock.request.findMany.mockResolvedValue([]);
   });
 
   it('skips when no indexer configuration is found', async () => {
@@ -76,7 +80,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-1',
         name: 'Torrent',
         size: 0,
@@ -104,6 +108,7 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-1',
               downloadClientId: 'hash-1',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
@@ -124,7 +129,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-2',
         name: 'Torrent',
         size: 0,
@@ -152,11 +157,15 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-2',
               downloadClientId: 'hash-2',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
       ])
-      .mockResolvedValueOnce([{ id: 'req-4', status: 'downloaded' }]);
+      .mockResolvedValueOnce([{
+        id: 'req-4', status: 'downloaded', type: 'audiobook', audiobook: null,
+        downloadHistory: [{ id: 'dh-4', indexerId: null, indexerName: 'IndexerA', downloadClient: 'qbittorrent', createdAt: new Date(), downloadStatus: 'completed', addedByRmab: true }],
+      }]);
 
     prismaMock.request.delete.mockResolvedValue({});
 
@@ -175,7 +184,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-ebook-1',
         name: 'Equal Rites - Terry Pratchett (epub)',
         size: 0,
@@ -204,6 +213,7 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-ebook-1',
               downloadClientId: 'hash-ebook-1',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
@@ -224,7 +234,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-ratio-1',
         name: 'Ratio Torrent',
         size: 0,
@@ -253,6 +263,7 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-ratio-1',
               downloadClientId: 'hash-ratio-1',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
@@ -273,7 +284,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-both-1',
         name: 'Both Torrent',
         size: 0,
@@ -302,6 +313,7 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-both-1',
               downloadClientId: 'hash-both-1',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
@@ -322,7 +334,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-both-2',
         name: 'Both Torrent',
         size: 0,
@@ -351,6 +363,7 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-both-2',
               downloadClientId: 'hash-both-2',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
@@ -371,7 +384,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-both-3',
         name: 'Both Torrent',
         size: 0,
@@ -400,6 +413,7 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-both-3',
               downloadClientId: 'hash-both-3',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
@@ -420,7 +434,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-noratio-1',
         name: 'No-Ratio Torrent',
         size: 0,
@@ -449,6 +463,7 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-noratio-1',
               downloadClientId: 'hash-noratio-1',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
@@ -469,7 +484,7 @@ describe('processCleanupSeededTorrents', () => {
     const qbtClientMock = {
       clientType: 'qbittorrent',
       protocol: 'torrent',
-      getDownload: vi.fn().mockResolvedValue({
+      probeDownload: probeFound({
         id: 'hash-shared',
         name: 'Shared Torrent',
         size: 0,
@@ -498,12 +513,16 @@ describe('processCleanupSeededTorrents', () => {
               torrentHash: 'hash-shared',
               downloadClientId: 'hash-shared',
               downloadClient: 'qbittorrent',
+              addedByRmab: true,
             },
           ],
         },
       ])
       // Shared torrent check finds an ebook request using same hash
-      .mockResolvedValueOnce([{ id: 'req-ebook-shared', status: 'downloading' }]);
+      .mockResolvedValueOnce([{
+        id: 'req-ebook-shared', status: 'downloading', type: 'ebook', audiobook: null,
+        downloadHistory: [{ id: 'dh-ebook-shared', indexerId: null, indexerName: 'SharedIndexer', downloadClient: 'qbittorrent', createdAt: new Date(), downloadStatus: 'downloading', addedByRmab: false }],
+      }]);
 
     const { processCleanupSeededTorrents } = await import('@/lib/processors/cleanup-seeded-torrents.processor');
     const result = await processCleanupSeededTorrents({ jobId: 'job-shared' });

@@ -4,6 +4,7 @@
  */
 
 import { PrismaClient } from '@/generated/prisma/client';
+import { oncePerProcess, processSingleton } from '@/lib/utils/process-singleton';
 
 /**
  * Append connection pool parameters to DATABASE_URL if not already present.
@@ -28,13 +29,15 @@ function getPooledDatabaseUrl(): string {
   return `${baseUrl}${separator}${params.join('&')}`;
 }
 
-// Prevent multiple instances of Prisma Client in development
-const globalForPrisma = globalThis as unknown as {
-  prisma: PrismaClient | undefined;
-};
-
-export const prisma =
-  globalForPrisma.prisma ??
+// One Prisma Client per process (survives dev HMR and duplicate module evaluation).
+// Two audiobook columns are left out of every audiobook result unless a query selects them (or sets
+// `omit: { <column>: false }`):
+// - `library_asin` (#325a): responses show only the effective value, through
+//   src/lib/services/library/library-display.ts.
+// - `file_size_bytes` (#600): a BigInt, which NextResponse.json cannot serialize, so full-row reads
+//   must not carry it into a response. Readers select it and convert it (toJsonSafe).
+// `requests.access_request` (#624) likewise: a response carries `accessRequest` only when it is true.
+export const prisma = processSingleton('prisma', () =>
   new PrismaClient({
     log: process.env.NODE_ENV === 'development' ? ['query', 'error', 'warn'] : ['error'],
     datasources: {
@@ -42,13 +45,18 @@ export const prisma =
         url: getPooledDatabaseUrl(),
       },
     },
-  });
-
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = prisma;
+    omit: {
+      audiobook: { libraryAsin: true, fileSizeBytes: true },
+      request: { accessRequest: true },
+    },
+  })
+);
 
 // Graceful shutdown
-process.on('beforeExit', async () => {
-  await prisma.$disconnect();
+oncePerProcess('prisma-disconnect', () => {
+  process.on('beforeExit', async () => {
+    await prisma.$disconnect();
+  });
 });
 
 export default prisma;

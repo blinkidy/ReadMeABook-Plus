@@ -7,6 +7,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/db';
 import { createRequestForUser } from '@/lib/services/request-creator.service';
+import { readJsonBody } from '@/lib/utils/request-body';
 import { RMABLogger } from '@/lib/utils/logger';
 
 const logger = RMABLogger.create('API.BookDateSwipe');
@@ -15,7 +16,9 @@ type RequestFormat = 'audiobook' | 'epub' | 'both';
 async function handler(req: AuthenticatedRequest) {
   try {
     const userId = req.user!.id;
-    const body = await req.json();
+    const parsed = await readJsonBody(req);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     const {
       recommendationId,
       action,

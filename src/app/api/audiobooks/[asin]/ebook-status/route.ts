@@ -12,6 +12,7 @@ import { prisma } from '@/lib/db';
 import { RMABLogger } from '@/lib/utils/logger';
 import { findBookOrbitMatch } from '@/lib/utils/audiobook-matcher';
 import { ADVANCEABLE_FROM_INTERACTIVE_SEARCH } from '@/lib/constants/request-statuses';
+import { ebookSourcesEnabled } from '@/lib/services/ebook-sources';
 
 const logger = RMABLogger.create('API.Audiobooks.EbookStatus');
 
@@ -53,18 +54,7 @@ export async function GET(
         );
       }
 
-      // Check which ebook sources are enabled
-      const [annasArchiveConfig, indexerSearchConfig, legacyConfig] = await Promise.all([
-        prisma.configuration.findUnique({ where: { key: 'ebook_annas_archive_enabled' } }),
-        prisma.configuration.findUnique({ where: { key: 'ebook_indexer_search_enabled' } }),
-        prisma.configuration.findUnique({ where: { key: 'ebook_sidecar_enabled' } }),
-      ]);
-
-      // Legacy migration: check old key if new keys don't exist
-      const isAnnasArchiveEnabled = annasArchiveConfig?.value === 'true' ||
-        (annasArchiveConfig === null && legacyConfig?.value === 'true');
-      const isIndexerSearchEnabled = indexerSearchConfig?.value === 'true';
-      const ebookSourcesEnabled = isAnnasArchiveEnabled || isIndexerSearchEnabled;
+      const sourcesEnabled = await ebookSourcesEnabled();
 
       // Find the audiobook by ASIN
       const audiobook = await prisma.audiobook.findFirst({
@@ -114,7 +104,7 @@ export async function GET(
         ]);
 
         return NextResponse.json({
-          ebookSourcesEnabled,
+          ebookSourcesEnabled: sourcesEnabled,
           hasActiveEbookRequest: false,
           existingEbookStatus: null,
           existingEbookRequestId: null,
@@ -189,7 +179,7 @@ export async function GET(
         existingAudiobookRequest.status !== 'failed';
 
       return NextResponse.json({
-        ebookSourcesEnabled,
+        ebookSourcesEnabled: sourcesEnabled,
         hasActiveEbookRequest: !!existingEbookRequest,
         existingEbookStatus: existingEbookRequest?.status || null,
         existingEbookRequestId: existingEbookRequest?.id || null,

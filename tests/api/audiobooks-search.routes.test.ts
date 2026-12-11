@@ -4,6 +4,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SearchStats } from '@/lib/utils/indexer-search-failures';
 
 let authRequest: any;
 
@@ -43,6 +44,22 @@ vi.mock('@/lib/utils/ranking-algorithm', () => ({
 vi.mock('@/lib/utils/indexer-grouping', () => ({
   groupIndexersByCategories: groupIndexersMock,
   getGroupDescription: groupDescriptionMock,
+}));
+
+
+// Prowlarr connection used by the download-URL guard and key stripping
+vi.mock('@/lib/integrations/prowlarr-connection', () => ({
+  getProwlarrConnection: async () => ({
+    baseUrl: 'http://prowlarr:9696',
+    apiKey: 'test-prowlarr-key',
+    base: { origin: 'http://prowlarr:9696', protocol: 'http:', hostname: 'prowlarr', host: 'prowlarr:9696', port: '9696', defaultPort: false, userinfo: '', basePath: '' },
+  }),
+}));
+
+
+// Interactive search permission is covered by tests/api/interactive-search-access.test.ts
+vi.mock('@/lib/middleware/interactive-search-access', () => ({
+  denyWithoutInteractiveSearchAccess: async () => null,
 }));
 
 describe('Audiobooks search torrents route', () => {
@@ -97,6 +114,9 @@ describe('Audiobooks search torrents route', () => {
     expect(payload.success).toBe(true);
     expect(payload.results[0].rank).toBe(1);
     expect(rankTorrentsMock).toHaveBeenCalled();
+    // Interactive search shows undersized and Audible DRM releases too: only automatic search drops them
+    expect(rankTorrentsMock.mock.calls[0][2]).not.toHaveProperty('minMBPerMinute');
+    expect(rankTorrentsMock.mock.calls[0][2]).not.toHaveProperty('rejectDrm');
   });
 
   it('cleans promotional title suffixes before searching indexers', async () => {
@@ -153,12 +173,65 @@ describe('Audiobooks search torrents route', () => {
     expect(prowlarrMock.searchWithVariations).toHaveBeenCalledWith('Title', 'Author', {
       categories: [3030],
       indexerIds: [1],
-    });
+    }, { exactTitle: false }, expect.any(Object));
     expect(payload.results).toHaveLength(100);
     expect(payload.results[0]).toEqual(expect.objectContaining({ title: 'Best result', rank: 1 }));
     expect(payload.truncated).toBe(true);
     expect(payload.rawCount).toBe(101);
   });
+
+  it('sends a title the user edited as given, with no fallback queries (#316)', async () => {
+    authRequest.json.mockResolvedValue({ title: 'Custom Title', author: 'Author', exactTitle: true });
+    configServiceMock.get
+      .mockResolvedValueOnce(JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10 }]))
+      .mockResolvedValueOnce(null);
+    groupIndexersMock.mockReturnValue({ groups: [{ categories: [3030], indexerIds: [1] }], skippedIndexers: [] });
+    prowlarrMock.searchWithVariations.mockResolvedValue([]);
+
+    const { POST } = await import('@/app/api/audiobooks/search-torrents/route');
+    await POST({} as never);
+
+    expect(prowlarrMock.searchWithVariations).toHaveBeenCalledWith('Custom Title', 'Author', {
+      categories: [3030],
+      indexerIds: [1],
+    }, { exactTitle: true }, expect.any(Object));
+  });
+
+  it('carries the failure count when indexer searches failed, not a bare "nothing found" (#522)', async () => {
+    authRequest.json.mockResolvedValue({ title: 'Title', author: 'Author' });
+    configServiceMock.get
+      .mockResolvedValueOnce(JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10 }]))
+      .mockResolvedValueOnce(null);
+    groupIndexersMock.mockReturnValue({ groups: [{ categories: [3030], indexerIds: [1] }], skippedIndexers: [] });
+    prowlarrMock.searchWithVariations.mockImplementation(async (_t: string, _a: string, _f: unknown, _o: unknown, stats: SearchStats) => {
+      stats.queriesSent += 2;
+      stats.queriesFailed += 2;
+      stats.failures.push(
+        { query: 'Title Author', message: 'Request failed with status code 400' },
+        { query: 'Title', message: 'Request failed with status code 400' },
+      );
+      return [];
+    });
+
+    const { POST } = await import('@/app/api/audiobooks/search-torrents/route');
+    const payload = await (await POST({} as never)).json();
+
+    expect(payload.results).toEqual([]);
+    expect(payload.searchFailures).toEqual({ failed: 2, total: 2, errors: ['Request failed with status code 400'] });
+    expect(JSON.stringify(payload)).not.toContain('test-prowlarr-key');
+  });
+
+  it('has no failure count when every search answered', async () => {
+    authRequest.json.mockResolvedValue({ title: 'Title', author: 'Author' });
+    configServiceMock.get
+      .mockResolvedValueOnce(JSON.stringify([{ id: 1, name: 'Indexer', protocol: 'torrent', priority: 10 }]))
+      .mockResolvedValueOnce(null);
+    groupIndexersMock.mockReturnValue({ groups: [{ categories: [3030], indexerIds: [1] }], skippedIndexers: [] });
+    prowlarrMock.searchWithVariations.mockResolvedValue([]);
+
+    const { POST } = await import('@/app/api/audiobooks/search-torrents/route');
+    const payload = await (await POST({} as never)).json();
+
+    expect(payload).not.toHaveProperty('searchFailures');
+  });
 });
-
-

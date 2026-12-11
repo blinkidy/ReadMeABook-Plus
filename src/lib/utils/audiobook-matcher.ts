@@ -11,6 +11,8 @@ import { prisma } from '@/lib/db';
 import { LibraryItem } from '@/lib/services/library';
 import { getSiblingAsins } from '@/lib/services/works.service';
 import { cleanIndexerSearchTitle } from './search-title';
+import type { OwningLibraryItem } from '@/lib/services/reported-issue.service';
+import { type CardEditions, markOwnedViaEditions } from './collapsed-card-editions';
 import { RMABLogger } from './logger';
 
 // Module-level logger
@@ -29,6 +31,8 @@ export interface AudiobookMatchResult {
   plexRatingKey: string | null;
   title: string;
   author: string;
+  /** The library item's own ASIN (null for an item matched through its GUID) */
+  asin?: string | null;
 }
 
 function normalizeBookKey(value: string): string {
@@ -312,11 +316,15 @@ export async function enrichAudiobookWithMatch(audiobook: AudiobookMatchInput & 
  * Processes in parallel for better performance.
  *
  * @param audiobooks - Audiobooks to enrich
- * @param userId - Optional user ID to check request status
+ * @param userId - Checked caller's id (`requireAuth` / `getOptionalAuthUser`). Request details
+ *   (status, ids, requester name) are added only when it is set; without it every book reports none.
+ * @param editions - Dedup views: editions merged into each card (`editionsByCard`); a card is owned
+ *   when any of them is in the library.
  */
 export async function enrichAudiobooksWithMatches(
   audiobooks: Array<AudiobookMatchInput & Record<string, any>>,
-  userId?: string
+  userId?: string,
+  editions?: CardEditions
 ) {
   // Batch parallel DB queries to avoid connection pool exhaustion
   const BATCH_SIZE = 5;
@@ -332,6 +340,15 @@ export async function enrichAudiobooksWithMatches(
       }
     }
   }
+
+  // Card ASIN -> its own library item (direct match): a report lands on the book linked to that item first
+  const ownItemByCard = new Map(results.filter((r) => r.plexGuid).map((r) => [r.asin, r.plexGuid as string]));
+  // Access requests (#624): `libraryAccess` on direct matches only, before edition and sibling marking
+  if (userId) await (await import('@/lib/services/library-access.service')).applyLibraryAccess(results.filter((r) => ownItemByCard.has(r.asin)), userId);
+
+  // Card ASIN -> the library item that owns it through another edition or a works sibling: a report
+  // from that card is recorded against the item (#639), so its issue state shows on the card
+  const libraryItemByCard = editions ? await markOwnedViaEditions(results, editions) : new Map<string, OwningLibraryItem>();
 
   // Works-table sibling expansion: check if unmatched ASINs have siblings in the library
   try {
@@ -366,6 +383,7 @@ export async function enrichAudiobooksWithMatches(
               );
               (result as any).isAvailable = true;
               (result as any).plexGuid = libMatch?.plexGuid || null;
+              if (libMatch?.asin) libraryItemByCard.set(result.asin, { asin: libMatch.asin, plexGuid: libMatch.plexGuid });
             }
           }
 
@@ -388,12 +406,11 @@ export async function enrichAudiobooksWithMatches(
     });
   }
 
-  // Always enrich with request status (check ANY user's requests)
   const asins = audiobooks.map(book => book.asin);
 
   // Get all audiobook records for these ASINs with ALL request types.
   // First-class ebook requests count as ownership once fulfilled.
-  const audiobookRecords = await prisma.audiobook.findMany({
+  const audiobookRecords = !userId ? [] : await prisma.audiobook.findMany({
     where: {
       audibleAsin: { in: asins },
     },
@@ -404,6 +421,7 @@ export async function enrichAudiobooksWithMatches(
         where: {
           deletedAt: null, // Only include active (non-deleted) requests
           type: { in: ['audiobook', 'ebook'] },
+          accessRequest: false, // an access request (#624) never routes the card's actions
         },
         select: {
           id: true,
@@ -467,7 +485,7 @@ export async function enrichAudiobooksWithMatches(
 
   // Enrich with reported issue status
   const { getOpenIssuesByAsins } = await import('@/lib/services/reported-issue.service');
-  const asinsWithIssues = await getOpenIssuesByAsins(asins);
+  const asinsWithIssues = await getOpenIssuesByAsins(asins, libraryItemByCard, ownItemByCard);
   for (const result of results) {
     (result as any).hasReportedIssue = asinsWithIssues.has(result.asin);
   }

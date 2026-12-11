@@ -1,9 +1,9 @@
 /**
  * Local Auth Provider (Username/Password)
- * Documentation: documentation/features/audiobookshelf-integration.md
+ * Documentation: documentation/backend/services/auth.md
  */
 
-import bcrypt from 'bcrypt';
+import { verifyPassword, type SignInGuard } from './signin-guard';
 import {
   IAuthProvider,
   LoginInitiation,
@@ -14,15 +14,18 @@ import {
 } from './IAuthProvider';
 import { generateAccessToken, generateRefreshToken } from '@/lib/utils/jwt';
 import { getConfigService } from '@/lib/services/config.service';
-import { getEncryptionService } from '@/lib/services/encryption.service';
 import { prisma } from '@/lib/db';
 import { RMABLogger } from '@/lib/utils/logger';
+import { getRegistrationRefusal, REJECTED_ACCOUNT_ERROR } from './local-account-status';
+import { checkLocalCredentials, createLocalAccount } from './local-account';
 
 const logger = RMABLogger.create('LocalAuth');
 
 interface LocalLoginParams extends CallbackParams {
   username: string;
   password: string;
+  /** Sign-in attempt limits; required (a call without one is refused) */
+  guard: SignInGuard;
 }
 
 interface RegisterParams {
@@ -33,7 +36,6 @@ interface RegisterParams {
 export class LocalAuthProvider implements IAuthProvider {
   type: 'local' = 'local';
   private configService = getConfigService();
-  private encryptionService = getEncryptionService();
 
   /**
    * Initiate login (no-op for local auth)
@@ -48,7 +50,13 @@ export class LocalAuthProvider implements IAuthProvider {
    */
   async handleCallback(params: CallbackParams): Promise<AuthResult> {
     try {
-      const { username, password } = params as LocalLoginParams;
+      const { username, password, guard } = params as LocalLoginParams;
+
+      // No guard means no attempt limits: refuse rather than check the password
+      if (!guard) {
+        logger.error('Sign-in refused: no attempt-limit guard was passed');
+        return { success: false, error: 'Invalid username or password' };
+      }
 
       if (!username || !password) {
         return { success: false, error: 'Username and password required' };
@@ -65,35 +73,30 @@ export class LocalAuthProvider implements IAuthProvider {
         },
       });
 
-      if (!user) {
+      const attempt = guard.begin(normalizedUsername, user ?? null);
+      if (!attempt.ok) {
+        return { success: false, error: attempt.error, retryAfterSeconds: attempt.retryAfterSeconds };
+      }
+
+      // Unknown names are checked against a dummy hash, so they answer like a wrong password
+      const passwordValid = await verifyPassword(user ?? null, password);
+      guard.settle(passwordValid);
+
+      if (!user || !passwordValid) {
         return { success: false, error: 'Invalid username or password' };
       }
 
-      // Check registration status
-      if (user.registrationStatus === 'pending_approval') {
+      // Registration status is checked after the password, as on the admin route
+      const refusal = getRegistrationRefusal(user.registrationStatus);
+      if (refusal === 'pending_approval') {
         return {
           success: false,
           requiresApproval: true,
         };
       }
 
-      if (user.registrationStatus === 'rejected') {
-        return { success: false, error: 'Account has been rejected' };
-      }
-
-      // Verify password
-      let passwordValid = false;
-      try {
-        // Decrypt the stored hash
-        const decryptedHash = this.encryptionService.decrypt(user.authToken || '');
-        passwordValid = await bcrypt.compare(password, decryptedHash);
-      } catch (error) {
-        logger.error('Password verification failed', { error: error instanceof Error ? error.message : String(error) });
-        return { success: false, error: 'Invalid username or password' };
-      }
-
-      if (!passwordValid) {
-        return { success: false, error: 'Invalid username or password' };
+      if (refusal === 'rejected') {
+        return { success: false, error: REJECTED_ACCOUNT_ERROR };
       }
 
       // Update last login
@@ -146,19 +149,11 @@ export class LocalAuthProvider implements IAuthProvider {
   async register(params: RegisterParams): Promise<AuthResult> {
     try {
       const { username, password } = params;
-      const normalizedUsername = username?.trim().toLowerCase();
 
-      // Validate
-      if (!normalizedUsername || normalizedUsername.length < 3) {
-        return { success: false, error: 'Username must be at least 3 characters' };
-      }
-
-      const allowWeakPassword = process.env.ALLOW_WEAK_PASSWORD === 'true';
-      if (!password) {
-        return { success: false, error: 'Password is required' };
-      }
-      if (!allowWeakPassword && password.length < 8) {
-        return { success: false, error: 'Password must be at least 8 characters' };
+      // Username and password rules come before the registration setting
+      const check = checkLocalCredentials(username, password);
+      if (!check.ok) {
+        return { success: false, error: check.error };
       }
 
       // Check if registration is enabled
@@ -167,46 +162,27 @@ export class LocalAuthProvider implements IAuthProvider {
         return { success: false, error: 'Registration is disabled' };
       }
 
-      // Check username uniqueness (only among non-deleted users)
-      const existing = await prisma.user.findFirst({
-        where: {
-          plexUsername: normalizedUsername,
-          authProvider: 'local',
-          deletedAt: null, // Allow reuse of usernames from deleted accounts
-        },
-      });
-
-      if (existing) {
-        return { success: false, error: 'Username already taken' };
-      }
-
-      // Hash password
-      const passwordHash = await bcrypt.hash(password, 10);
-
-      // Encrypt the hash before storing
-      const encryptedHash = this.encryptionService.encrypt(passwordHash);
-
       // Determine registration status
       const requireApproval = (await this.configService.get('auth.require_admin_approval')) === 'true';
-      const registrationStatus = requireApproval ? 'pending_approval' : 'approved';
 
       // Check if first user (make admin)
+      // Soft-deleted users count on purpose: a deleted account must never make the next sign-up an admin
       const userCount = await prisma.user.count();
       const isFirstUser = userCount === 0;
 
-      // Create user
-      const user = await prisma.user.create({
-        data: {
-          plexId: `local-${normalizedUsername}`,
-          plexUsername: normalizedUsername,
-          authToken: encryptedHash,
-          authProvider: 'local',
+      const created = await createLocalAccount(
+        { username, password },
+        {
           role: isFirstUser ? 'admin' : 'user',
           isSetupAdmin: isFirstUser,
-          registrationStatus: isFirstUser ? 'approved' : registrationStatus,
+          registrationStatus: isFirstUser || !requireApproval ? 'approved' : 'pending_approval',
           lastLoginAt: new Date(),
-        },
-      });
+        }
+      );
+      if (!created.ok) {
+        return { success: false, error: created.error };
+      }
+      const { user } = created;
 
       // If requires approval and not first user, return pending status
       if (requireApproval && !isFirstUser) {
@@ -294,7 +270,7 @@ export class LocalAuthProvider implements IAuthProvider {
         return false;
       }
 
-      if (user.registrationStatus === 'pending_approval' || user.registrationStatus === 'rejected') {
+      if (getRegistrationRefusal(user.registrationStatus)) {
         return false;
       }
 

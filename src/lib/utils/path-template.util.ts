@@ -1,10 +1,20 @@
 /**
  * Path Template Engine Utility
- * Documentation: documentation/backend/services/file-organizer.md
+ * Documentation: documentation/phase3/file-organization.md
  *
- * Provides template variable substitution, validation, and preview generation
- * for audiobook file organization paths.
+ * Template variable substitution, validation and previews for organization paths.
  */
+
+import { capFilenameBytes, capGraphemeUnits, capPathComponents } from './path-component';
+import {
+  VALID_VARIABLES,
+  INVALID_PATH_CHARS,
+  checkBraceContents,
+  findVariablesInContent,
+  resolveFormattedBlock,
+  usesFormat,
+  variableValue,
+} from './path-template-variables';
 
 /**
  * Template variables for path substitution
@@ -28,16 +38,6 @@ export interface ValidationResult {
 }
 
 /**
- * Supported template variable names
- */
-const VALID_VARIABLES = ['author', 'title', 'narrator', 'asin', 'year', 'series', 'seriesPart'];
-
-/**
- * Invalid file path characters (outside of template variables)
- */
-const INVALID_PATH_CHARS = /[<>:"|?*]/;
-
-/**
  * Placeholder characters for escaped braces during substitution.
  * Uses Unicode Private Use Area characters that won't appear in metadata
  * and won't be affected by path cleanup operations.
@@ -53,7 +53,7 @@ const RBRACE_PLACEHOLDER = '\uE001';
  * @returns Sanitized path component
  */
 function sanitizePath(name: string): string {
-  return (
+  return capGraphemeUnits(
     name
       // Remove invalid filename characters
       .replace(/[<>:"/\\|?*]/g, '')
@@ -62,31 +62,10 @@ function sanitizePath(name: string): string {
       .replace(/^\.+/, '')
       .replace(/\.+$/, '')
       // Collapse multiple spaces
-      .replace(/\s+/g, ' ')
-      // Limit length (255 chars max for most filesystems)
-      .slice(0, 200)
+      .replace(/\s+/g, ' '),
+    // 200 UTF-16 units, cut between characters (#474); the 255-byte cap comes later
+    200,
   );
-}
-
-/**
- * Find valid template variable names within arbitrary content text.
- * Sorts by length descending to prevent substring false matches
- * (e.g., 'seriesPart' matched before 'series').
- * Uses word-boundary detection to avoid matching variable names
- * that are substrings of other words.
- */
-function findVariablesInContent(content: string): string[] {
-  const sortedVars = [...VALID_VARIABLES].sort((a, b) => b.length - a.length);
-  const found: string[] = [];
-
-  for (const varName of sortedVars) {
-    const regex = new RegExp(`(?<![a-zA-Z0-9])${varName}(?![a-zA-Z0-9])`);
-    if (regex.test(content)) {
-      found.push(varName);
-    }
-  }
-
-  return found;
 }
 
 /**
@@ -110,6 +89,11 @@ function resolveConditionalBlocks(
       return match;
     }
 
+    // {seriesPart:00} and blocks using it (#250); all other content resolves as before
+    if (usesFormat(content)) {
+      return resolveFormattedBlock(content, variables, sanitizePath);
+    }
+
     // Find variables in the content
     const foundVars = findVariablesInContent(content);
 
@@ -120,7 +104,7 @@ function resolveConditionalBlocks(
 
     // Check if all found variables have non-empty values
     const allPresent = foundVars.every(varName => {
-      const value = variables[varName as keyof TemplateVariables];
+      const value = variableValue(variables, varName, sanitizePath);
       return value !== undefined && value !== null && String(value).trim() !== '';
     });
 
@@ -133,7 +117,7 @@ function resolveConditionalBlocks(
     let result = content;
     const sortedVars = [...foundVars].sort((a, b) => b.length - a.length);
     for (const varName of sortedVars) {
-      const value = variables[varName as keyof TemplateVariables];
+      const value = variableValue(variables, varName, sanitizePath);
       const sanitizedValue = sanitizePath(String(value).trim());
       const regex = new RegExp(`(?<![a-zA-Z0-9])${varName}(?![a-zA-Z0-9])`, 'g');
       result = result.replace(regex, sanitizedValue);
@@ -146,7 +130,7 @@ function resolveConditionalBlocks(
 /**
  * Substitute template variables with actual values
  *
- * Supported variables: {author}, {title}, {narrator}, {asin}
+ * Supported variables: VALID_VARIABLES ({primaryAuthor} is derived from author)
  * - Handles missing/null variables gracefully (omits them)
  * - Applies path sanitization to all substituted values
  * - Removes multiple consecutive spaces after substitution
@@ -179,7 +163,7 @@ export function substituteTemplate(
 
   // Substitute each variable
   for (const key of VALID_VARIABLES) {
-    const value = variables[key as keyof TemplateVariables];
+    const value = variableValue(variables, key, sanitizePath);
     const regex = new RegExp(`\\{${key}\\}`, 'g');
 
     if (value !== undefined && value !== null) {
@@ -215,7 +199,9 @@ export function substituteTemplate(
   result = result.replace(new RegExp(LBRACE_PLACEHOLDER, 'g'), '{');
   result = result.replace(new RegExp(RBRACE_PLACEHOLDER, 'g'), '}');
 
-  return result;
+  // The per-variable cap counts characters; a folder name is limited to 255 bytes,
+  // which non-Latin text or several variables in one component can pass (#264)
+  return capPathComponents(result);
 }
 
 /**
@@ -263,41 +249,14 @@ export function validateTemplate(template: string): ValidationResult {
   // Extract all variables from the stripped template
   const variableMatches = templateWithoutEscapedBraces.match(/\{[^}]+\}/g);
 
-  if (variableMatches) {
-    for (const match of variableMatches) {
-      const content = match.slice(1, -1); // Remove { and }
-
-      // Simple variable — exact match to a valid variable name
-      if (VALID_VARIABLES.includes(content)) {
-        continue;
-      }
-
-      // Conditional block — must contain at least one valid variable
-      const foundVars = findVariablesInContent(content);
-      if (foundVars.length === 0) {
-        return {
-          valid: false,
-          error: `No valid variable found in conditional block: {${content}}. Valid variables are: ${VALID_VARIABLES.map(v => `{${v}}`).join(', ')}`
-        };
-      }
-
-      // Check literal text inside conditional block for invalid path chars
-      let literalText = content;
-      const sortedVars = [...foundVars].sort((a, b) => b.length - a.length);
-      for (const varName of sortedVars) {
-        literalText = literalText.replace(
-          new RegExp(`(?<![a-zA-Z0-9])${varName}(?![a-zA-Z0-9])`, 'g'),
-          ''
-        );
-      }
-      const invalidCharsInBlock = literalText.match(INVALID_PATH_CHARS);
-      if (invalidCharsInBlock) {
-        return {
-          valid: false,
-          error: `Invalid characters found: ${[...new Set(invalidCharsInBlock)].join(', ')}. These characters are not allowed in path templates.`
-        };
-      }
-    }
+  // Each {...}: a variable, a supported format, or a conditional block holding one
+  const blockError = checkBraceContents(
+    variableMatches,
+    'No valid variable found in conditional block:',
+    'path templates'
+  );
+  if (blockError) {
+    return blockError;
   }
 
   // Remove valid variables and conditional blocks to check remaining text for invalid chars
@@ -432,41 +391,10 @@ export function validateFilenameTemplate(template: string): ValidationResult {
   // Extract all variables from the stripped template
   const variableMatches = templateWithoutEscapedBraces.match(/\{[^}]+\}/g);
 
-  if (variableMatches) {
-    for (const match of variableMatches) {
-      const content = match.slice(1, -1);
-
-      // Simple variable
-      if (VALID_VARIABLES.includes(content)) {
-        continue;
-      }
-
-      // Conditional block — must contain at least one valid variable
-      const foundVars = findVariablesInContent(content);
-      if (foundVars.length === 0) {
-        return {
-          valid: false,
-          error: `No valid variable found in: {${content}}. Valid variables are: ${VALID_VARIABLES.map(v => `{${v}}`).join(', ')}`,
-        };
-      }
-
-      // Check literal text inside conditional block for invalid filename chars
-      let literalText = content;
-      const sortedVars = [...foundVars].sort((a, b) => b.length - a.length);
-      for (const varName of sortedVars) {
-        literalText = literalText.replace(
-          new RegExp(`(?<![a-zA-Z0-9])${varName}(?![a-zA-Z0-9])`, 'g'),
-          ''
-        );
-      }
-      const invalidCharsInBlock = literalText.match(INVALID_PATH_CHARS);
-      if (invalidCharsInBlock) {
-        return {
-          valid: false,
-          error: `Invalid characters found: ${[...new Set(invalidCharsInBlock)].join(', ')}. These characters are not allowed in filenames.`,
-        };
-      }
-    }
+  // Each {...}: a variable, a supported format, or a conditional block holding one
+  const blockError = checkBraceContents(variableMatches, 'No valid variable found in:', 'filenames');
+  if (blockError) {
+    return blockError;
   }
 
   // Remove valid variables and conditional blocks to check remaining text
@@ -561,21 +489,22 @@ export function buildRenamedFilename(
   // remove any residual slashes that conditional blocks might have introduced
   baseName = baseName.replace(/[/\\]/g, '');
 
-  // Sanitize again for filename safety
-  baseName = baseName
-    .replace(/[<>:"/\\|?*]/g, '')
-    .trim()
-    .replace(/^\.+/, '')
-    .replace(/\.+$/, '')
-    .replace(/\s+/g, ' ')
-    .slice(0, 200);
+  // Sanitize again for filename safety; 200 UTF-16 units, cut between characters (#474)
+  baseName = capGraphemeUnits(
+    baseName
+      .replace(/[<>:"/\\|?*]/g, '')
+      .trim()
+      .replace(/^\.+/, '')
+      .replace(/\.+$/, '')
+      .replace(/\s+/g, ' '),
+    200,
+  );
 
-  if (index !== undefined) {
-    baseName = `${baseName} - ${index}`;
-  }
+  const indexSuffix = index !== undefined ? ` - ${index}` : '';
 
   // Ensure extension starts with a dot
   const ext = originalExtension.startsWith('.') ? originalExtension : `.${originalExtension}`;
 
-  return `${baseName}${ext}`;
+  // Fit 255 bytes, cutting the name only so " - N" and the extension stay whole (#264)
+  return capFilenameBytes(baseName, `${indexSuffix}${ext}`);
 }

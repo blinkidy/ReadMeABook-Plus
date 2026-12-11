@@ -34,6 +34,8 @@ function makeAudiobookItem(overrides: Record<string, any> = {}) {
     id: overrides.id ?? 'item-1',
     addedAt: overrides.addedAt ?? 1700000000000,
     updatedAt: overrides.updatedAt ?? 1700000100000,
+    ...(overrides.path !== undefined ? { path: overrides.path } : {}),
+    ...(overrides.isMissing !== undefined ? { isMissing: overrides.isMissing } : {}),
     media: {
       duration: overrides.duration ?? 3600,
       coverPath: overrides.coverPath ?? '/covers/1.jpg',
@@ -146,13 +148,15 @@ describe('AudiobookshelfLibraryService', () => {
         publishedYear: '2020',
         duration: 3600,
         coverPath: '/covers/1.jpg',
+        path: '/audiobooks/Author/Title',
+        isMissing: false,
       }),
     ]);
 
     const service = new AudiobookshelfLibraryService();
     const items = await service.getLibraryItems('lib-1');
 
-    expect(items[0]).toEqual({
+    expect(items[0]).toStrictEqual({
       id: 'item-1',
       externalId: 'item-1',
       title: 'Title',
@@ -166,7 +170,59 @@ describe('AudiobookshelfLibraryService', () => {
       year: 2020,
       addedAt: new Date(1700000000000),
       updatedAt: new Date(1700000100000),
+      path: '/audiobooks/Author/Title',
+      isMissing: false,
+      explicit: false,
     });
+  });
+
+  // The Explicit repair reads it (#542): set only when the listing carries the key; ABS has no default
+  it.each([
+    [true, true],
+    [false, false],
+    [null, false],
+  ])('maps a listed explicit %s to %s', async (listedValue, expected) => {
+    const listedItem = makeAudiobookItem({ id: 'item-x' });
+    listedItem.media.metadata.explicit = listedValue as boolean;
+    apiMock.getABSLibraryItems.mockResolvedValue([listedItem]);
+
+    const [item] = await new AudiobookshelfLibraryService().getLibraryItems('lib-1');
+
+    expect(item.explicit).toBe(expected);
+  });
+
+  it('leaves explicit unset when the listing has no such key', async () => {
+    const listedItem = makeAudiobookItem({ id: 'item-y' });
+    delete (listedItem.media.metadata as { explicit?: unknown }).explicit;
+    apiMock.getABSLibraryItems.mockResolvedValue([listedItem]);
+
+    const [item] = await new AudiobookshelfLibraryService().getLibraryItems('lib-1');
+
+    expect(item).not.toHaveProperty('explicit');
+  });
+
+  it('leaves path fields undefined when ABS sends none', async () => {
+    apiMock.getABSLibraryItems.mockResolvedValue([makeAudiobookItem({ id: 'item-2' })]);
+
+    const [item] = await new AudiobookshelfLibraryService().getLibraryItems('lib-1');
+
+    expect(item.path).toBeUndefined();
+    expect(item.isMissing).toBeUndefined();
+  });
+
+  it('maps media tags only when the listing carries a list of strings (#232)', async () => {
+    const tagged = makeAudiobookItem({ id: 'item-t' });
+    tagged.media = { ...tagged.media, tags: ['keepme', 'req:alice'] } as typeof tagged.media;
+    const odd = makeAudiobookItem({ id: 'item-o' });
+    odd.media = { ...odd.media, tags: ['ok', 7] } as typeof odd.media;
+    apiMock.getABSLibraryItems.mockResolvedValue([tagged, odd, makeAudiobookItem({ id: 'item-n' })]);
+
+    const [t, o, n] = await new AudiobookshelfLibraryService().getLibraryItems('lib-1');
+
+    expect(t.tags).toEqual(['keepme', 'req:alice']);
+    expect(t.tags).not.toBe((tagged.media as { tags: string[] }).tags);
+    expect('tags' in o).toBe(false);
+    expect('tags' in n).toBe(false);
   });
 
   it('returns null when item fetch fails', async () => {
