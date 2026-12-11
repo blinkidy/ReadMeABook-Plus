@@ -100,7 +100,9 @@ vi.mock('@/lib/services/reported-issue.service', () => ({
 }));
 
 /** What every caller gets for each book: catalog data and availability. */
-const base = (asin: string) => ({ asin, isAvailable: false, plexGuid: null, hasReportedIssue: false });
+const base = (asin: string) => ({
+  asin, isAvailable: false, audiobookAvailable: false, ebookAvailable: false, plexGuid: null, hasReportedIssue: false,
+});
 
 /** The body a checked account gets (unchanged from before). */
 const SIGNED_IN = [

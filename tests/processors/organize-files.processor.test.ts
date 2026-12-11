@@ -107,8 +107,8 @@ describe('processOrganizeFiles', () => {
       coverArtUrl: null,
       audibleAsin: 'B000000001',
       year: 2020,
-      series: 'Test Series',
-      seriesPart: '1',
+      series: null,
+      seriesPart: null,
     });
     organizerMock.organize.mockResolvedValue({
       success: true,
@@ -1027,7 +1027,7 @@ describe('processOrganizeFiles', () => {
     // The audiobook claim also refuses a delivered request (#629); the ebook claim refuses cancelled only
     it.each([
       ['audiobook', { notIn: ['cancelled', 'available', 'downloaded'] }],
-      ['ebook', { not: 'cancelled' }],
+      ['ebook', { notIn: ['cancelled', 'available'] }],
     ])('does not import a cancelled or deleted %s request', async (type, claimStatus) => {
       prismaMock.request.findUnique.mockResolvedValue({ id: 'req-c', type, userId: 'u1', user: { plexUsername: 'testuser' } });
       // The 'processing' claim matches no row: cancelled (or deleted) while the job waited

@@ -605,7 +605,8 @@ describe('Request Approval Workflow', () => {
         user: { id: 'user-1', plexUsername: 'testuser' },
       } as any);
 
-      prismaMock.request.update.mockResolvedValue({
+      prismaMock.request.updateMany.mockResolvedValue({ count: 1 });
+      prismaMock.request.findUnique.mockResolvedValue({
         id: 'req-5',
         status: 'downloading',
         userId: 'user-1',
