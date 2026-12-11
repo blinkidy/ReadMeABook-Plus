@@ -105,7 +105,7 @@ describe('AudiobookDetailsModal Explicit tick on Interactive Search (existing re
   it('saves the mark on the request when the pick is confirmed, before select-torrent', async () => {
     await pickRelease();
 
-    await waitFor(() => expect(selectTorrentMock).toHaveBeenCalledWith('req-1', release));
+    await waitFor(() => expect(selectTorrentMock).toHaveBeenCalledWith('req-1', release, []));
     expect(searchMock).toHaveBeenCalledWith('req-1', undefined); // the advance path: the existing request
     expect(markCalls()).toHaveLength(1);
     expect(JSON.parse(String((markCalls()[0][1] as RequestInit).body))).toEqual({ explicit: true });
@@ -126,7 +126,7 @@ describe('AudiobookDetailsModal Explicit tick on Interactive Search (existing re
   it('a request already marked: no second save, the pick goes ahead', async () => {
     await pickRelease({ requestExplicit: true }, false);
 
-    await waitFor(() => expect(selectTorrentMock).toHaveBeenCalledWith('req-1', release));
+    await waitFor(() => expect(selectTorrentMock).toHaveBeenCalledWith('req-1', release, []));
     expect(markCalls()).toHaveLength(0);
   });
 

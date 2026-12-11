@@ -58,7 +58,7 @@ function recordWrites(): unknown[] {
 }
 
 function expectDelivered() {
-  expect(prismaMock.request.update).toHaveBeenCalledWith({ where: { id: 'req-eb' }, data: expect.objectContaining({ status: 'downloaded' }) });
+  expect(prismaMock.request.updateMany).toHaveBeenCalledWith({ where: expect.objectContaining({ id: 'req-eb', deletedAt: null }), data: expect.objectContaining({ status: 'available', progress: 100 }) });
 }
 
 describe('ebook organize: placement record (real FileOrganizer + placeFile)', () => {

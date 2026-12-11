@@ -91,7 +91,7 @@ describe('createRequestForUser: access requests (#624)', () => {
     expect(jobQueueMock.addSearchJob).not.toHaveBeenCalled();
     expect(releaseGateMock).not.toHaveBeenCalled();
     expect(grantMock).not.toHaveBeenCalled();
-    expect(jobQueueMock.addNotificationJob).toHaveBeenCalledWith('request_pending_approval', 'req-new', 'Held Book', 'Author', 'carol');
+    expect(jobQueueMock.addNotificationJob).toHaveBeenCalledWith('request_pending_approval', 'req-new', 'Held Book', 'Author', 'carol', undefined, 'audiobook');
   });
 
   it('the returned row is flagged and carries no stored path, files hash or item id', async () => {
@@ -127,7 +127,7 @@ describe('createRequestForUser: access requests (#624)', () => {
   it('auto-approved but the grant finds the book gone: stays waiting, admins notified, no search', async () => {
     const result = await create('admin-1');
     expect(result).toMatchObject({ success: true, request: { status: 'awaiting_approval', accessRequest: true } });
-    expect(jobQueueMock.addNotificationJob).toHaveBeenCalledWith('request_pending_approval', 'req-new', 'Held Book', 'Author', 'carol');
+    expect(jobQueueMock.addNotificationJob).toHaveBeenCalledWith('request_pending_approval', 'req-new', 'Held Book', 'Author', 'carol', undefined, 'audiobook');
     expect(jobQueueMock.addSearchJob).not.toHaveBeenCalled();
   });
 
@@ -213,7 +213,7 @@ describe('createRequestForUser: access requests (#624)', () => {
     const result = await create();
 
     expect(result).toMatchObject({ success: true, request: { id: 'req-new', status: 'awaiting_approval', accessRequest: true } });
-    expect(jobQueueMock.addNotificationJob).toHaveBeenCalledWith('request_pending_approval', 'req-new', 'Held Book', 'Author', 'carol');
+    expect(jobQueueMock.addNotificationJob).toHaveBeenCalledWith('request_pending_approval', 'req-new', 'Held Book', 'Author', 'carol', undefined, 'audiobook');
     expect(jobQueueMock.addSearchJob).not.toHaveBeenCalled();
   });
 });

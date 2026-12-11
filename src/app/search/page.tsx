@@ -58,7 +58,7 @@ function SearchPageContent() {
   // Filter out titles already owned in a format the user wants hidden
   const filteredResults = useMemo(
     () => results.filter((b: Audiobook) => {
-      if (hideAudiobookAvailable && (b.audiobookAvailable || b.requestStatus === 'completed')) return false;
+      if (hideAudiobookAvailable && ((b.audiobookAvailable ?? (b.isAvailable && !b.ebookAvailable)) || b.requestStatus === 'completed')) return false;
       if (hideEbookAvailable && b.ebookAvailable) return false;
       return true;
     }),

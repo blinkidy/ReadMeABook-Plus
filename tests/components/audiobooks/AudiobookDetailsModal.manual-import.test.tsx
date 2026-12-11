@@ -40,6 +40,7 @@ async function openManualImport(props: Record<string, unknown>) {
   const { AudiobookDetailsModal } = await import('@/components/audiobooks/AudiobookDetailsModal');
   render(<AudiobookDetailsModal asin="ASIN123" isOpen onClose={vi.fn()} isAvailable={false} {...props} />);
   await act(async () => {});
+  fireEvent.click(screen.getByRole('button', { name: /admin/i }));
   fireEvent.click(screen.getByTitle('Manual Import'));
   return screen.getByTestId('manual-import');
 }

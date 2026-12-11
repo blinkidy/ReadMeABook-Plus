@@ -62,10 +62,10 @@ describe('AudiobookDetailsModal Explicit checkbox', () => {
     await open();
 
     expect(box()).not.toBeChecked();
-    fireEvent.click(screen.getByRole('button', { name: 'Request Audiobook' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Request' }));
     await act(async () => {});
 
-    expect(createRequestMock).toHaveBeenCalledWith(expect.objectContaining({ asin: 'ASIN1' }), { explicit: false });
+    expect(createRequestMock).toHaveBeenCalledWith(expect.objectContaining({ asin: 'ASIN1' }), { mediaType: 'audiobook' });
   });
 
   it('ticked (after the confirm) sends explicit true', async () => {
@@ -73,10 +73,10 @@ describe('AudiobookDetailsModal Explicit checkbox', () => {
 
     fireEvent.click(box()!);
     fireEvent.click(screen.getByRole('button', { name: 'Mark explicit' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Request Audiobook' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Request' }));
     await act(async () => {});
 
-    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { explicit: true });
+    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { mediaType: 'audiobook', explicit: true });
   });
 
   it('an admin ticks without a confirm, and the interactive search creates the request marked', async () => {
@@ -84,6 +84,7 @@ describe('AudiobookDetailsModal Explicit checkbox', () => {
     await open();
 
     fireEvent.click(box()!);
+    fireEvent.click(screen.getByRole('button', { name: /admin/i }));
     fireEvent.click(screen.getByTitle('Interactive Search'));
 
     expect(searchModalProps).toHaveBeenLastCalledWith(expect.objectContaining({ explicit: true }));
@@ -107,10 +108,10 @@ describe('AudiobookDetailsModal Explicit checkbox', () => {
     state.enabled = false;
     await open();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Request Audiobook' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Request' }));
     await act(async () => {});
 
-    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { explicit: false });
+    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { mediaType: 'audiobook' });
   });
 
   it('a marked request re-opened for a re-request starts checked and locked', async () => {
@@ -132,9 +133,9 @@ describe('AudiobookDetailsModal Explicit checkbox', () => {
 
     fireEvent.click(box()!);
     expect(box()).not.toBeChecked();
-    fireEvent.click(screen.getByRole('button', { name: 'Request Audiobook' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Request' }));
     await act(async () => {});
 
-    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { explicit: false });
+    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { mediaType: 'audiobook' });
   });
 });

@@ -75,7 +75,7 @@ describe('enrichAudiobooksWithMatches: libraryAccess (#624)', () => {
     await enrichAudiobooksWithMatches(cards, 'user-1');
     expect(prismaMock.audiobook.findMany).toHaveBeenCalledWith(expect.objectContaining({
       select: expect.objectContaining({
-        requests: expect.objectContaining({ where: { deletedAt: null, type: 'audiobook', accessRequest: false } }),
+        requests: expect.objectContaining({ where: { deletedAt: null, type: { in: ['audiobook', 'ebook'] }, accessRequest: false } }),
       }),
     }));
   });

@@ -102,7 +102,9 @@ describe('createRequestForUser stores the series from the Audible catalog', () =
     audibleServes('B0REQS0003', 'fails');
     prismaMock.audiobook.findFirst.mockResolvedValue(null);
 
-    const result = await createRequestForUser(USER, { asin: 'B0REQS0003', title: 'Synthetic Second Book', author: 'Synthetic Author' });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    const request = createRequestForUser(USER, { asin: 'B0REQS0003', title: 'Synthetic Second Book', author: 'Synthetic Author' });
+    const result = await vi.runAllTimersAsync().then(() => request).finally(() => vi.useRealTimers());
 
     expect(result.success).toBe(true);
     const { data } = prismaMock.audiobook.create.mock.calls[0][0];

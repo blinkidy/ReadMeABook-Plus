@@ -128,6 +128,7 @@ describe('AudiobookDetailsModal opened for a request', () => {
   ])('accessRequest %s: Interactive Search buttons %i', async (accessRequest, count) => {
     render(<AudiobookDetailsModal asin="ASIN1" isOpen={true} onClose={vi.fn()} requestStatus="awaiting_approval" requestId="r1" requestedByUserId="u1" accessRequest={accessRequest} />);
     await act(async () => {});
+    fireEvent.click(screen.getByRole('button', { name: /admin/i }));
     expect(screen.queryAllByTitle('Interactive Search')).toHaveLength(count);
   });
 
@@ -139,6 +140,7 @@ describe('AudiobookDetailsModal opened for a request', () => {
   ])('accessRequest %s, %s: Manual Import buttons %i (admin)', async (accessRequest, requestStatus, count) => {
     render(<AudiobookDetailsModal asin="ASIN1" isOpen={true} onClose={vi.fn()} requestStatus={requestStatus} requestId="r1" requestedByUserId="u1" accessRequest={accessRequest} />);
     await act(async () => {});
+    fireEvent.click(screen.getByRole('button', { name: /admin/i }));
     expect(screen.queryAllByTitle('Manual Import')).toHaveLength(count);
   });
 });

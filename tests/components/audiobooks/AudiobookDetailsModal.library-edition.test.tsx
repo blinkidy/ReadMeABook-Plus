@@ -131,8 +131,8 @@ describe('AudiobookDetailsModal: a library edition that differs from the request
     expect(actionAsins().length).toBeGreaterThan(0);
     expect(new Set(actionAsins())).toEqual(new Set([X]));
 
-    await act(async () => { fireEvent.click(screen.getByTitle('Grab Ebook')); });
-    expect(fetchEbookMock).toHaveBeenCalledWith(X);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Submit Request' })); });
+    expect(createRequestMock).toHaveBeenCalledWith(requested, { mediaType: 'epub' });
 
     fireEvent.click(screen.getByRole('button', { name: 'Report Issue' }));
     expect(reportProps.at(-1)).toMatchObject({ asin: X, bookTitle: 'Requested Title', bookAuthor: 'Requested Author', coverArtUrl: requested.coverArtUrl });
@@ -140,7 +140,7 @@ describe('AudiobookDetailsModal: a library edition that differs from the request
     fireEvent.click(screen.getByTitle('Search Ebook Sources'));
     expect(searchProps.at(-1)).toMatchObject({ searchMode: 'ebook', asin: X, audiobook: { title: 'Requested Title', author: 'Requested Author' } });
 
-    await act(async () => { fireEvent.click(screen.getByTitle('Ignore from Auto-Requests')); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Ignore from Auto-Requests' })); });
     expect(addIgnoreMock).toHaveBeenCalledWith(expect.objectContaining({ asin: X, title: 'Requested Title', author: 'Requested Author' }));
   });
 
@@ -149,13 +149,14 @@ describe('AudiobookDetailsModal: a library edition that differs from the request
     await open({ libraryAsin: Y, isAvailable: false });
     expect(screen.getByRole('heading', { name: 'Library Title' })).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole('button', { name: /admin/i }));
     fireEvent.click(screen.getByTitle('Interactive Search'));
     expect(searchProps.at(-1)).toMatchObject({ audiobook: { title: 'Requested Title', author: 'Requested Author' }, fullAudiobook: requested });
 
     fireEvent.click(screen.getByTitle('Manual Import'));
     expect(importProps.at(-1)).toMatchObject({ audiobook: { asin: X, title: 'Requested Title', author: 'Requested Author' } });
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Request Audiobook' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Submit Request' })); });
     expect(createRequestMock).toHaveBeenCalledWith(requested, expect.anything());
   });
 

@@ -93,7 +93,8 @@ describe('processSearchEbook indexer search query', () => {
     expect(jobQueueMock.addDownloadJob).toHaveBeenCalledWith(
       'req-9',
       { id: 'parent-9', title: 'Indexer Book', author: 'Indexer Author' },
-      expect.objectContaining({ title: 'Indexer Author - Indexer Book (epub)' })
+      expect.objectContaining({ title: 'Indexer Author - Indexer Book (epub)' }),
+      []
     );
   });
 

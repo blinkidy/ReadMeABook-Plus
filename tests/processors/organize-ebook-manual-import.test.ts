@@ -18,7 +18,7 @@ const jobQueueMock = vi.hoisted(() => ({ addNotificationJob: vi.fn(() => Promise
 const configMock = vi.hoisted(() => ({ getBackendMode: vi.fn(), get: vi.fn() }));
 
 vi.mock('@/lib/db', () => ({ prisma: prismaMock }));
-vi.mock('@/lib/utils/file-organizer', () => ({ getFileOrganizer: () => organizerMock }));
+vi.mock('@/lib/utils/file-organizer', () => ({ getFileOrganizer: () => organizerMock, getEbookFileOrganizer: () => organizerMock }));
 vi.mock('@/lib/services/library', () => ({ getLibraryService: () => ({ triggerLibraryScan: vi.fn() }) }));
 vi.mock('@/lib/services/config.service', () => ({ getConfigService: () => configMock }));
 vi.mock('@/lib/services/job-queue.service', () => ({ getJobQueueService: () => jobQueueMock }));
@@ -107,9 +107,9 @@ describe('ebook manual import organize', () => {
     expect(fs.existsSync(pdf)).toBe(false);
     expect(fs.existsSync(epub)).toBe(true);
     expect(fs.existsSync(mp3)).toBe(true);
-    expect(prismaMock.request.update).toHaveBeenCalledWith({
-      where: { id: 'req-eb' },
-      data: expect.objectContaining({ status: 'downloaded' }),
+    expect(prismaMock.request.updateMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({ id: 'req-eb', deletedAt: null }),
+      data: expect.objectContaining({ status: 'available', progress: 100 }),
     });
   });
 

@@ -138,7 +138,6 @@ export function InteractiveTorrentSearchModal({
 
   const [results, setResults] = useState<(RankedTorrent & { qualityScore?: number; source?: string; ebookFormat?: string })[]>([]);
   const [confirmTorrent, setConfirmTorrent] = useState<TorrentResult | null>(null);
-  const [beforeSelectError, setBeforeSelectError] = useState<string | null>(null);
   const [blockedLookup, setBlockedLookup] = useState<BlockedReleaseLookup>(EMPTY_BLOCKED_LOOKUP);
   // Explicit confirmation that the download click actually worked, shown
   // in-modal for a beat before closing — some callers (e.g. the admin
@@ -188,7 +187,7 @@ export function InteractiveTorrentSearchModal({
       : isEbookMode
         ? (useAsinMode ? isSelectingEbookByAsin : isSelectingEbook)
         : (hasRequestId ? isSelectingTorrent : isRequestingWithTorrent);
-  const error = beforeSelectError || (replaceIssueId
+  const error = (replaceIssueId
     ? (replaceError || (hasRequestId ? searchByRequestError : searchByAudiobookError))
     : isEbookMode
       ? (useAsinMode ? (searchEbooksByAsinError || selectEbookByAsinError) : (searchEbooksError || selectEbookError))
@@ -320,7 +319,6 @@ export function InteractiveTorrentSearchModal({
     const run = {};
     confirmRunRef.current = run;
     let outcome: { needsApproval?: boolean } | undefined;
-    setBeforeSelectError(null);
     try {
       if (onConfirm) {
         // Custom confirm handler (e.g., admin approve-with-torrent flow)
@@ -342,10 +340,7 @@ export function InteractiveTorrentSearchModal({
       } else if (hasRequestId) {
         if (beforeSelect) {
           setIsCustomConfirming(true); // Download and Cancel stay disabled while the mark saves
-          await beforeSelect().catch((err: unknown) => {
-            setBeforeSelectError(err instanceof Error ? err.message : String(err));
-            throw err;
-          });
+          await beforeSelect();
           if (confirmRunRef.current !== run) return; // backed out while it saved
         }
         await selectTorrent(requestId, confirmTorrent, candidates);

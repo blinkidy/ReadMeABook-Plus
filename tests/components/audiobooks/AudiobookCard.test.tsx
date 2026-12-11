@@ -80,7 +80,7 @@ describe('AudiobookCard', () => {
 
     render(<AudiobookCard audiobook={{ ...baseAudiobook, isAvailable: true }} />);
 
-    expect(screen.queryByText('In Your Library')).not.toBeInTheDocument();
+    expect(screen.getByText('In Your Library')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'View details for Test Book by Author' })).toBeInTheDocument();
   });
 
@@ -96,7 +96,7 @@ describe('AudiobookCard', () => {
     expect(screen.getByTestId('details-modal')).toHaveAttribute('data-open', 'true');
   });
 
-  it('shows processing state with a spinner for downloading requests', async () => {
+  it('shows the processing label and pulsing status dot for downloading requests', async () => {
     const { AudiobookCard } = await import('@/components/audiobooks/AudiobookCard');
 
     const { container } = render(
@@ -107,7 +107,7 @@ describe('AudiobookCard', () => {
 
     // Processing status is shown as a div overlay, not a button
     expect(screen.getByText('Processing')).toBeInTheDocument();
-    expect(container.querySelector('.animate-spin')).not.toBeNull();
+    expect(container.querySelector('.animate-pulse')).not.toBeNull();
   });
 
   it('labels a downloaded request "Downloaded" like My Requests, not Processing (#298)', async () => {
@@ -139,7 +139,7 @@ describe('AudiobookCard', () => {
       />
     );
 
-    expect(screen.queryByText('Requested')).not.toBeInTheDocument();
+    expect(screen.getByText('Requested')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'View details for Test Book by Author' })).toBeInTheDocument();
   });
 

@@ -102,7 +102,7 @@ export async function processShelfBooks(
           title: mapping?.title || book.title,
           author: mapping?.author || book.author,
           coverArtUrl: mapping?.coverUrl || book.coverUrl,
-        }, { mediaType: 'epub' });
+        }, { mediaType: 'epub', automatic: true });
 
         if (result.success) {
           stats.requestsCreated++;

@@ -92,7 +92,8 @@ describe('#497: an ebook request delete removes only the ebook file that request
 
     expect(result.success).toBe(true);
     expect(result.filesDeleted).toBe(false);
-    expect(result.filesKeptReason).toBeUndefined();
+    if (status === 'available') expect(result.filesKeptReason).toContain('no record');
+    else expect(result.filesKeptReason).toBeUndefined();
     expect(snapshot(lib.media)).toEqual(before);
   });
 

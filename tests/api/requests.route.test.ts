@@ -76,7 +76,7 @@ describe('Requests API routes', () => {
       audiobook: { asin: 'ASIN-2', title: 'Title', author: 'Author' },
     });
     prismaMock.request.findFirst.mockResolvedValueOnce(null);
-    prismaMock.plexLibrary.findFirst.mockResolvedValueOnce({ plexGuid: 'plex-1' });
+    findPlexMatchMock.mockResolvedValueOnce({ plexGuid: 'plex-1' });
 
     const { POST } = await import('@/app/api/requests/route');
     const response = await POST({} as any);

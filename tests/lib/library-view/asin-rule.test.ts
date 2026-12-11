@@ -15,6 +15,7 @@ interface Row { plexGuid: string; asin: string | null; plexRatingKey: string | n
 /** The DB prefilter findPlexMatch runs, emulated as Postgres does it: case-sensitive equals/contains. */
 function emulateDb(rows: Row[]) {
   prismaMock.plexLibrary.findMany.mockImplementation(async ({ where }: any) => {
+    if (!where.OR) return [];
     const [byAsin, byGuid] = where.OR;
     return rows.filter((r) => r.asin === byAsin.asin || r.plexGuid.includes(byGuid.plexGuid.contains));
   });

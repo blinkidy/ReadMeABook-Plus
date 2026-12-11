@@ -82,8 +82,8 @@ describe('PreferencesContext', () => {
     localStorage.setItem('preferences', JSON.stringify({ hideAvailable: true }));
     const seen: [boolean, boolean][] = [];
     const Probe = () => {
-      const { hydrated, hideAvailable } = usePreferences();
-      seen.push([hydrated, hideAvailable]);
+      const { hydrated, hideAudiobookAvailable } = usePreferences();
+      seen.push([hydrated, hideAudiobookAvailable]);
       return <span data-testid="hydrated">{String(hydrated)}</span>;
     };
     render(

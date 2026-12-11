@@ -70,7 +70,7 @@ describe('BookDate swipe — release-date gate', () => {
       userId: 'user-1',
       title: 'Future Book',
       author: 'Future Author',
-      audnexusAsin: 'ASIN-FUTURE',
+      audnexusAsin: 'B000000001',
     } as any);
     prismaMock.bookDateSwipe.create.mockResolvedValueOnce({} as any);
     audibleServiceMock.getAudiobookDetails.mockResolvedValueOnce({
@@ -81,7 +81,7 @@ describe('BookDate swipe — release-date gate', () => {
       id: 'ab-future',
       title: 'Future Book',
       author: 'Future Author',
-      audibleAsin: 'ASIN-FUTURE',
+      audibleAsin: 'B000000001',
     } as any);
     prismaMock.request.findFirst.mockResolvedValueOnce(null);
     prismaMock.user.findUnique.mockResolvedValueOnce({
@@ -120,7 +120,7 @@ describe('BookDate swipe — release-date gate', () => {
       userId: 'user-1',
       title: 'Old Book',
       author: 'Old Author',
-      audnexusAsin: 'ASIN-PAST',
+      audnexusAsin: 'B000000002',
     } as any);
     prismaMock.bookDateSwipe.create.mockResolvedValueOnce({} as any);
     audibleServiceMock.getAudiobookDetails.mockResolvedValueOnce({
@@ -131,7 +131,7 @@ describe('BookDate swipe — release-date gate', () => {
       id: 'ab-past',
       title: 'Old Book',
       author: 'Old Author',
-      audibleAsin: 'ASIN-PAST',
+      audibleAsin: 'B000000002',
     } as any);
     prismaMock.request.findFirst.mockResolvedValueOnce(null);
     prismaMock.user.findUnique.mockResolvedValueOnce({
@@ -169,7 +169,7 @@ describe('BookDate swipe — release-date gate', () => {
       userId: 'user-1',
       title: 'Off Book',
       author: 'Off Author',
-      audnexusAsin: 'ASIN-OFF',
+      audnexusAsin: 'B000000003',
     } as any);
     prismaMock.bookDateSwipe.create.mockResolvedValueOnce({} as any);
     audibleServiceMock.getAudiobookDetails.mockResolvedValueOnce({
@@ -180,7 +180,7 @@ describe('BookDate swipe — release-date gate', () => {
       id: 'ab-off',
       title: 'Off Book',
       author: 'Off Author',
-      audibleAsin: 'ASIN-OFF',
+      audibleAsin: 'B000000003',
     } as any);
     prismaMock.request.findFirst.mockResolvedValueOnce(null);
     prismaMock.user.findUnique.mockResolvedValueOnce({

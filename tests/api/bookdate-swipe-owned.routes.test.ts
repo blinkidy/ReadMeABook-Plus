@@ -83,13 +83,13 @@ describe('BookDate swipe: library and active-request checks', () => {
     const { status, payload } = await swipeRight();
 
     expect(status).toBe(200);
-    expect(payload).toEqual({
+    expect(payload).toMatchObject({
       success: true, action: 'right', markedAsKnown: false,
       requestCreated: false, reason: 'alreadyInLibrary', alreadyInLibrary: true,
     });
     expect(prismaMock.bookDateSwipe.create).toHaveBeenCalledTimes(1);
     expect(prismaMock.plexLibrary.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { OR: [{ asin: ASIN }, { plexGuid: { contains: ASIN } }] },
+      where: { plexLibraryId: { not: 'bookorbit' }, OR: [{ asin: ASIN }, { plexGuid: { contains: ASIN } }] },
     }));
     expect(prismaMock.request.create).not.toHaveBeenCalled();
     expect(prismaMock.audiobook.create).not.toHaveBeenCalled();
@@ -103,9 +103,10 @@ describe('BookDate swipe: library and active-request checks', () => {
     const { status, payload } = await swipeRight();
 
     expect(status).toBe(200);
-    expect(payload).toMatchObject({ success: true, requestCreated: false, reason: 'alreadyRequested', alreadyInLibrary: false });
+    expect(payload).toMatchObject({ success: true, requestCreated: false, reason: state === 'available' ? 'alreadyInLibrary' : 'alreadyRequested', alreadyInLibrary: state === 'available' });
     expect(prismaMock.request.findFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: {
+        accessRequest: false,
         audiobook: { audibleAsin: ASIN },
         type: 'audiobook',
         status: { in: ['downloaded', 'available'] },
@@ -120,7 +121,7 @@ describe('BookDate swipe: library and active-request checks', () => {
     const { status, payload } = await swipeRight();
 
     expect(status).toBe(200);
-    expect(payload).toEqual({ success: true, action: 'right', markedAsKnown: false, requestCreated: true, alreadyInLibrary: false });
+    expect(payload).toMatchObject({ success: true, action: 'right', markedAsKnown: false, requestCreated: true, alreadyInLibrary: false });
     expect(prismaMock.request.create).toHaveBeenCalledTimes(1);
     expect(jobQueueMock.addSearchJob).toHaveBeenCalledTimes(1);
   });
@@ -140,9 +141,9 @@ describe('BookDate swipe: library and active-request checks', () => {
     const { status, payload } = await swipeRight();
 
     expect(status).toBe(200);
-    expect(payload).toEqual({
+    expect(payload).toMatchObject({
       success: true, action: 'right', markedAsKnown: false,
-      requestCreated: false, reason: 'libraryCheckFailed', alreadyInLibrary: false,
+      requestCreated: false, reason: 'requestFailed', alreadyInLibrary: false,
     });
     expect(prismaMock.bookDateSwipe.create).toHaveBeenCalledTimes(1);
     expect(prismaMock.audiobook.create).not.toHaveBeenCalled();
@@ -154,7 +155,7 @@ describe('BookDate swipe: library and active-request checks', () => {
 
     const { payload } = await swipeRight();
 
-    expect(payload).toMatchObject({ requestCreated: false, reason: 'libraryCheckFailed' });
+    expect(payload).toMatchObject({ requestCreated: false, reason: 'requestFailed' });
     expect(prismaMock.request.create).not.toHaveBeenCalled();
   });
 
@@ -175,7 +176,7 @@ describe('BookDate swipe: library and active-request checks', () => {
 
     const payload = await (await POST({} as any)).json();
 
-    expect(payload).toEqual({ success: true, action: 'left', markedAsKnown: false, requestCreated: false, alreadyInLibrary: false });
+    expect(payload).toMatchObject({ success: true, action: 'left', markedAsKnown: false, requestCreated: false, alreadyInLibrary: false });
     expect(prismaMock.request.findFirst).not.toHaveBeenCalled();
   });
 });

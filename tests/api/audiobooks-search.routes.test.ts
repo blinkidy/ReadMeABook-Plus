@@ -137,7 +137,9 @@ describe('Audiobooks search torrents route', () => {
     expect(prowlarrMock.searchWithVariations).toHaveBeenCalledWith(
       'Yesteryear',
       'Caro Claire Burke',
-      expect.objectContaining({ categories: [1], indexerIds: [1] })
+      expect.objectContaining({ categories: [1], indexerIds: [1] }),
+      expect.any(Object),
+      expect.any(Object)
     );
   });
 

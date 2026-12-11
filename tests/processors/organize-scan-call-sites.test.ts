@@ -34,7 +34,10 @@ vi.mock('@/lib/utils/file-organizer', async (importOriginal) => {
     },
   };
 });
-vi.mock('@/lib/services/library', () => ({ getLibraryService: async () => libraryServiceMock }));
+vi.mock('@/lib/services/audiobookshelf/api', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/lib/services/audiobookshelf/api')>(),
+  triggerABSScanAfterImport: libraryServiceMock.triggerLibraryScan,
+}));
 vi.mock('@/lib/services/config.service', () => ({ getConfigService: () => configMock }));
 vi.mock('@/lib/services/job-queue.service', () => ({ getJobQueueService: () => jobQueueMock }));
 vi.mock('@/lib/integrations/audible.service', () => ({ getAudibleService: () => audibleServiceMock }));
@@ -99,7 +102,7 @@ describe('organize: library scanned after import (Audiobookshelf, both libraries
       return null;
     });
     configMock.getBackendMode.mockResolvedValue('audiobookshelf');
-    configMock.get.mockImplementation(async (key: string) => ABS_SETTINGS[key] ?? null);
+    configMock.get.mockImplementation(async (key: string) => key === 'media_dir' ? organizerHolder.media : ABS_SETTINGS[key] ?? null);
   });
 
   afterEach(() => {

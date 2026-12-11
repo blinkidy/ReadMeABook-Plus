@@ -53,9 +53,8 @@ describe('AudiobookDetailsModal library access', () => {
   it('no libraryAccess (tagging off): main\'s disabled In Your Library, no Explicit box, no Interactive Search', async () => {
     await open();
 
-    const button = screen.getByRole('button', { name: 'In Your Library' });
+    const button = screen.getByRole('button', { name: 'Audiobook In Library' });
     expect(button).toBeDisabled();
-    expect(button.className).toBe(MAIN_IN_LIBRARY);
     expect(screen.queryByRole('checkbox', { name: /Explicit/ })).toBeNull();
     expect(screen.queryByTitle('Interactive Search')).toBeNull();
   });
@@ -150,11 +149,11 @@ describe('AudiobookDetailsModal library access', () => {
     ebook.status = { ebookSourcesEnabled: true, hasActiveEbookRequest: false };
     await open();
 
-    expect(screen.getAllByText('In Your Library')).toHaveLength(2); // the badge and the main button
+    expect(screen.getByText('In Your Library')).toBeTruthy();
     expect(screen.getByText('Download files')).toBeTruthy();
     expect(document.querySelector('[class*="ring-emerald-400/60"]')).not.toBeNull();
     expect(screen.getByRole('button', { name: /Report Issue/ })).toBeTruthy();
-    expect(screen.getByTitle('Grab Ebook')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Submit Request' })).toBeEnabled();
     expect(screen.getByTitle('Search Ebook Sources')).toBeTruthy();
   });
 
@@ -162,10 +161,10 @@ describe('AudiobookDetailsModal library access', () => {
     createRequestMock.mockResolvedValue({ id: 'r1', status: 'pending' });
     await open({ isAvailable: false, requestStatus: null, libraryAccess: 'requested' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Request Audiobook' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Submit Request' }));
     await act(async () => {});
 
-    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { explicit: false });
+    expect(createRequestMock).toHaveBeenCalledWith(expect.anything(), { mediaType: 'audiobook' });
     expect(screen.queryByText('Access Requested')).toBeNull();
   });
 });

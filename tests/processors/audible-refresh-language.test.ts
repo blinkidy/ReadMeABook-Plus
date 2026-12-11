@@ -56,7 +56,7 @@ beforeEach(() => {
   state.catalog = [];
   clientMock.get.mockImplementation(async (url: string) => {
     if (url === '/1.0/catalog/products') return { status: 200, data: { products: state.catalog }, headers: {} };
-    return { status: 200, data: url === '/search' ? state.searchHtml : state.html, headers: {} };
+    return { status: 200, data: url.startsWith('/charts/best/category-audiobooks/') ? state.searchHtml : state.html, headers: {} };
   });
   prismaMock.userHomeSection.findMany.mockResolvedValue([]);
   prismaMock.audibleCache.findMany.mockResolvedValue([]);

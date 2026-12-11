@@ -371,7 +371,9 @@ export function AudiobookDetailsModal({
   const effectiveStatus = localRequestStatus;
   const ebookAvailable = ebookStatus?.ebookAvailable ?? false;
   const audiobookAvailable = ebookStatus?.audiobookAvailable ?? (isAvailable && !ebookAvailable);
-  const audiobookEffectiveStatus = ebookStatus ? ebookStatus.existingAudiobookStatus : effectiveStatus;
+  const audiobookEffectiveStatus = requestType === 'audiobook' && requestId
+    ? effectiveStatus
+    : ebookStatus?.existingAudiobookStatus ?? (requestType !== 'ebook' ? effectiveStatus : null);
   const status = getStatusInfo(audiobookAvailable, audiobookEffectiveStatus, requestedByUsername);
   const bothFormatsAvailable = audiobookAvailable && ebookAvailable;
   const hasEbookInProgress = !!ebookStatus?.hasActiveEbookRequest && !ebookAvailable;
@@ -379,7 +381,7 @@ export function AudiobookDetailsModal({
   const isEbookRequest = requestType === 'ebook';
   const canSearchAudiobook = !isEbookRequest && !audiobookAvailable && !accessRequest;
   const canRequestEbook = !ebookAvailable && !!ebookStatus?.ebookSourcesEnabled && !ebookStatus?.hasActiveEbookRequest;
-  const canSearchEbook = !accessRequest && (isEbookRequest || (canRequestEbook && audiobookAvailable));
+  const canSearchEbook = !accessRequest && !libraryAccess && (isEbookRequest || (canRequestEbook && audiobookAvailable));
   const advanceEbookRequestId = isEbookRequest && requestId && user
     && (requestedByUserId === user.id || user.role === 'admin')
     && (EBOOK_ADVANCEABLE_FROM_INTERACTIVE_SEARCH as readonly string[]).includes(effectiveStatus ?? '')
@@ -394,13 +396,14 @@ export function AudiobookDetailsModal({
   // The format-aware endpoint supplies one authoritative audiobook tuple. Never
   // combine the caller's latest request row (which may be an ebook) with this
   // audiobook status when deciding which request select-torrent should advance.
-  const shouldAdvance = !!ebookStatus?.existingAudiobookRequestId
-    && !!user
-    && (ebookStatus.existingAudiobookRequestedByUserId === user.id || user.role === 'admin')
-    && (ADVANCEABLE_FROM_INTERACTIVE_SEARCH as readonly string[]).includes(ebookStatus.existingAudiobookStatus ?? '');
-  const advanceRequestId = shouldAdvance
-    ? ebookStatus?.existingAudiobookRequestId ?? undefined
-    : undefined;
+  const useFormatStatus = ebookStatus?.existingAudiobookRequestId !== undefined;
+  const audiobookRequestId = useFormatStatus ? ebookStatus?.existingAudiobookRequestId : !isEbookRequest ? requestId : null;
+  const audiobookRequestOwner = useFormatStatus ? ebookStatus?.existingAudiobookRequestedByUserId : requestedByUserId;
+  const audiobookRequestStatus = useFormatStatus ? ebookStatus?.existingAudiobookStatus : effectiveStatus;
+  const advanceRequestId = audiobookRequestId && user && !accessRequest
+    && (audiobookRequestOwner === user.id || user.role === 'admin')
+    && (ADVANCEABLE_FROM_INTERACTIVE_SEARCH as readonly string[]).includes(audiobookRequestStatus ?? '')
+    ? audiobookRequestId : undefined;
   const showExplicit = explicitMarkOn && !!user && !accessRequest && !isEbookRequest
     && !audiobookAvailable && audiobookEffectiveStatus !== 'denied'
     && ((canRequestAudiobook && requestFormat !== 'epub') || !!advanceRequestId);
@@ -1193,10 +1196,15 @@ export function AudiobookDetailsModal({
               </div>}
             </div>
 
-            {canSearchEbook && isEbookRequest && user && user.role !== 'admin' && user.permissions?.interactiveSearch !== false && (
+            {canSearchAudiobook && advanceRequestId && user?.role !== 'admin' && user?.permissions?.interactiveSearch !== false && (
+              <button type="button" title="Interactive Search" onClick={handleInteractiveSearch} className="rounded-lg bg-purple-100 px-4 py-2 text-sm font-medium text-purple-700 dark:bg-purple-900/30 dark:text-purple-300">
+                Interactive Search
+              </button>
+            )}
+            {canSearchEbook && user && user.role !== 'admin' && user.permissions?.interactiveSearch !== false && (
               <button
                 type="button"
-                title="Interactive Search"
+                title={isEbookRequest ? "Interactive Search" : "Search Ebook Sources"}
                 onClick={() => setShowInteractiveSearchEbook(true)}
                 className="rounded-lg bg-orange-100 px-4 py-2 text-sm font-medium text-orange-700 dark:bg-orange-900/30 dark:text-orange-300"
               >
@@ -1213,13 +1221,13 @@ export function AudiobookDetailsModal({
                     </div>
                   )}
                   {canSearchAudiobook && (
-                    <button type="button" onClick={handleInteractiveSearch} className="flex items-center gap-3 rounded-xl bg-purple-100 px-4 py-3 text-left text-sm font-medium text-purple-700 transition-colors hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-300 dark:hover:bg-purple-900/50">
+                    <button type="button" title="Interactive Search" onClick={handleInteractiveSearch} className="flex items-center gap-3 rounded-xl bg-purple-100 px-4 py-3 text-left text-sm font-medium text-purple-700 transition-colors hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-300 dark:hover:bg-purple-900/50">
                       <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" /></svg>
                       Interactive Search
                     </button>
                   )}
                   {!accessRequest && (isEbookRequest ? !ebookAvailable : canSearchAudiobook) && !['downloading', 'processing', 'searching', 'downloaded', 'completed', 'available'].includes((isEbookRequest ? effectiveStatus : audiobookEffectiveStatus) || '') && (
-                    <button type="button" onClick={() => setShowManualImport(true)} className="flex items-center gap-3 rounded-xl bg-teal-100 px-4 py-3 text-left text-sm font-medium text-teal-700 transition-colors hover:bg-teal-200 dark:bg-teal-900/30 dark:text-teal-300 dark:hover:bg-teal-900/50">
+                    <button type="button" title="Manual Import" onClick={() => setShowManualImport(true)} className="flex items-center gap-3 rounded-xl bg-teal-100 px-4 py-3 text-left text-sm font-medium text-teal-700 transition-colors hover:bg-teal-200 dark:bg-teal-900/30 dark:text-teal-300 dark:hover:bg-teal-900/50">
                       <FolderArrowDownIcon className="h-5 w-5" />
                       Manual Import
                     </button>

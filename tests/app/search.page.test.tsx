@@ -113,7 +113,7 @@ describe('SearchPage', () => {
     const { default: SearchPage } = await import('@/app/search/page');
     render(<SearchPage />);
 
-    expect(screen.getByText('Start typing to search for audiobooks')).toBeInTheDocument();
+    expect(screen.getByText('Start typing to search for audiobooks and books')).toBeInTheDocument();
     expect(useSearchMock).toHaveBeenCalledWith('', {});
   });
 
@@ -207,7 +207,7 @@ describe('SearchPage', () => {
       fireEvent.change(screen.getByLabelText('Title'), { target: { value: '   ' } });
       await tick(400);
       expect(useSearchMock).toHaveBeenLastCalledWith('', {});
-      expect(screen.getByText('Start typing to search for audiobooks')).toBeInTheDocument();
+      expect(screen.getByText('Start typing to search for audiobooks and books')).toBeInTheDocument();
 
       await tick(100);
       expect(useSearchMock).toHaveBeenLastCalledWith('', { author: 'Brandon Sanderson' });
@@ -223,7 +223,7 @@ describe('SearchPage', () => {
       await tick(500);
       expect(screen.getByText('No results found for narrator "Ray Porter"')).toBeInTheDocument();
 
-      fireEvent.change(screen.getByPlaceholderText('Search by title, author, or narrator...'), { target: { value: 'dune' } });
+      fireEvent.change(screen.getByPlaceholderText('Search audiobooks and books by title, author, or narrator...'), { target: { value: 'dune' } });
       fireEvent.change(screen.getByLabelText('Author'), { target: { value: 'Frank Herbert' } });
       await tick(500);
       expect(useSearchMock).toHaveBeenLastCalledWith('dune', { author: 'Frank Herbert', narrator: 'Ray Porter' });
@@ -256,7 +256,7 @@ describe('SearchPage', () => {
       expect(within(panel).queryByRole('button', { name: 'Clear filters' })).toBeNull();
       await tick(500);
       expect(useSearchMock).toHaveBeenLastCalledWith('', {});
-      expect(screen.getByText('Start typing to search for audiobooks')).toBeInTheDocument();
+      expect(screen.getByText('Start typing to search for audiobooks and books')).toBeInTheDocument();
     });
 
     it('collapsed with a filter set, the toggle names it; zero results offer Clear filters, which clears it', async () => {
@@ -264,7 +264,7 @@ describe('SearchPage', () => {
       await renderPage();
       const toggle = screen.getByRole('button', { name: 'Filters' });
       fireEvent.click(toggle);
-      fireEvent.change(screen.getByPlaceholderText('Search by title, author, or narrator...'), { target: { value: 'dragon' } });
+      fireEvent.change(screen.getByPlaceholderText('Search audiobooks and books by title, author, or narrator...'), { target: { value: 'dragon' } });
       fireEvent.change(screen.getByLabelText('Author'), { target: { value: 'Paolini' } });
       fireEvent.click(toggle);
       await tick(500);
@@ -276,7 +276,7 @@ describe('SearchPage', () => {
 
       fireEvent.click(emptyClear);
       expect(screen.getByLabelText('Author')).toHaveValue('');
-      expect(screen.getByPlaceholderText('Search by title, author, or narrator...')).toHaveFocus();
+      expect(screen.getByPlaceholderText('Search audiobooks and books by title, author, or narrator...')).toHaveFocus();
       expect(screen.getByRole('button', { name: 'Filters' })).toBe(toggle);
       await tick(500);
       expect(useSearchMock).toHaveBeenLastCalledWith('dragon', {});
@@ -287,7 +287,7 @@ describe('SearchPage', () => {
     it('zero results without filters: the empty state has no Clear filters button', async () => {
       noResults();
       await renderPage();
-      fireEvent.change(screen.getByPlaceholderText('Search by title, author, or narrator...'), { target: { value: 'zzqx' } });
+      fireEvent.change(screen.getByPlaceholderText('Search audiobooks and books by title, author, or narrator...'), { target: { value: 'zzqx' } });
       await tick(500);
 
       expect(screen.getByText('No results found for "zzqx"')).toBeInTheDocument();
@@ -297,10 +297,10 @@ describe('SearchPage', () => {
     it('spaces alone in the search box are not a search', async () => {
       noResults();
       await renderPage();
-      fireEvent.change(screen.getByPlaceholderText('Search by title, author, or narrator...'), { target: { value: '   ' } });
+      fireEvent.change(screen.getByPlaceholderText('Search audiobooks and books by title, author, or narrator...'), { target: { value: '   ' } });
       await tick(500);
 
-      expect(screen.getByText('Start typing to search for audiobooks')).toBeInTheDocument();
+      expect(screen.getByText('Start typing to search for audiobooks and books')).toBeInTheDocument();
     });
   });
 });

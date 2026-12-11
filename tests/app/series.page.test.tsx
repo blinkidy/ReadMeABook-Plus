@@ -152,7 +152,7 @@ describe('series page search failures', () => {
     await waitFor(() => expect(api.urls).toEqual([KEY, KEY]));
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Try again' })));
 
-    const input = screen.getByPlaceholderText('Search by series name...');
+    const input = screen.getByPlaceholderText('Search audiobook and book series...');
     input.focus();
     fireEvent.change(input, { target: { value: 'other' } });
     expect(await screen.findByText('No series found for "other"', {}, { timeout: 2000 })).toBeInTheDocument();

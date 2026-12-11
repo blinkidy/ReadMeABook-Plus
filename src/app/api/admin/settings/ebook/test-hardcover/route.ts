@@ -15,7 +15,7 @@ export async function POST(request: NextRequest) {
   return requireAuth(request, async (req: AuthenticatedRequest) => {
     return requireAdmin(req, async () => {
       try {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(request);
         if (!body.ok) return body.response;
         const apiKey = body.data?.apiKey;
 

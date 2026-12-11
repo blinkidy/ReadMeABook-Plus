@@ -16,10 +16,12 @@ import { renderWithProviders } from '../helpers/render';
 
 // Plain holder: the config's mockReset clears vi.fn implementations per test
 const api = vi.hoisted(() => ({ fetcher: (async () => ({})) as (url: string) => Promise<unknown>, hideAvailable: false }));
-vi.mock('@/lib/utils/api', () => ({ authenticatedFetcher: (url: string) => api.fetcher(url) }));
+vi.mock('@/lib/utils/api', () => ({ authenticatedFetcher: (url: string) => url.startsWith('/api/books/search')
+    ? Promise.resolve({ results: [], totalResults: 0, hasMore: false })
+    : api.fetcher(url) }));
 vi.mock('@/contexts/PreferencesContext', () => ({
   usePreferences: () => ({
-    cardSize: 5, setCardSize: () => {}, squareCovers: false, setSquareCovers: () => {}, hideAvailable: api.hideAvailable, setHideAvailable: () => {},
+    cardSize: 5, setCardSize: () => {}, squareCovers: false, setSquareCovers: () => {}, hideAudiobookAvailable: api.hideAvailable, setHideAudiobookAvailable: () => {}, hideEbookAvailable: false, setHideEbookAvailable: () => {},
   }),
 }));
 vi.mock('@/components/auth/ProtectedRoute', () => ({ ProtectedRoute: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
@@ -42,7 +44,7 @@ const HIDDEN_LINE = /in other languages hidden/;
 async function search(query: string) {
   const { default: SearchPage } = await import('@/app/search/page');
   renderWithProviders(<SearchPage />);
-  fireEvent.change(screen.getByPlaceholderText('Search by title, author, or narrator...'), { target: { value: query } });
+  fireEvent.change(screen.getByPlaceholderText('Search audiobooks and books by title, author, or narrator...'), { target: { value: query } });
   await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
 }
 

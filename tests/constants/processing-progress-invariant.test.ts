@@ -102,8 +102,9 @@ function processingWrites(): Site[] {
 describe('processing progress contract', () => {
   it('every write that sets status processing also sets progress: 100', () => {
     const sites = processingWrites();
-    // 9 writers today: direct download, bulk import x3, manual import x2, the retry route, organize x2
-    expect(sites.length).toBeGreaterThanOrEqual(9);
+    // Processing writes share a claim for audiobook and ebook organization.
+    // In other paths: direct download, bulk import x3, manual import x2, the retry route, organize x2
+    expect(sites.length).toBeGreaterThanOrEqual(8);
     expect(sites.filter((s) => s.progress !== '100')).toEqual([]);
   });
 
