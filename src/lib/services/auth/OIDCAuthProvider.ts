@@ -203,6 +203,15 @@ export class OIDCAuthProvider implements IAuthProvider {
         };
       }
 
+      // The user row is keyed on the subject; it may only be an OIDC account's row
+      if (!(await this.subjectRowIsOidcAccount(userinfo.sub))) {
+        logger.warn('OIDC sign-in refused: existing account is not an OIDC account');
+        return {
+          success: false,
+          error: 'This account cannot sign in with single sign-on. Please contact the administrator.',
+        };
+      }
+
       // Map OIDC claims to UserInfo
       const username = (userinfo.preferred_username || userinfo.email || userinfo.sub) as string;
       const email = userinfo.email as string | undefined;
@@ -218,6 +227,7 @@ export class OIDCAuthProvider implements IAuthProvider {
 
         if (!existingUser) {
           // Check if this is the first user - they should bypass approval
+          // Soft-deleted users count on purpose: a deleted account must never let the next sign-up skip approval
           const userCount = await prisma.user.count();
           const isFirstUser = userCount === 0;
 
@@ -349,13 +359,28 @@ export class OIDCAuthProvider implements IAuthProvider {
   }
 
   /**
-   * Find user by OIDC subject
+   * True when no row uses this subject as its plexId, or that row is an OIDC account
+   * (authProvider 'oidc'). Subjects in the local-account id space are never used.
+   */
+  private async subjectRowIsOidcAccount(oidcSubject: string): Promise<boolean> {
+    const existing = await prisma.user.findUnique({
+      where: { plexId: oidcSubject },
+      select: { authProvider: true },
+    });
+    if (existing) return existing.authProvider === 'oidc';
+    return !oidcSubject.toLowerCase().startsWith('local-');
+  }
+
+  /**
+   * Find the live user for an OIDC subject (a deleted account never counts, so it can
+   * never let a returning user skip approval)
    */
   private async findUserByOIDCSubject(oidcSubject: string) {
     return await prisma.user.findFirst({
       where: {
         oidcSubject,
         authProvider: 'oidc',
+        deletedAt: null,
       },
     });
   }
@@ -401,6 +426,7 @@ export class OIDCAuthProvider implements IAuthProvider {
     const providerName = await this.configService.get('oidc.provider_name');
 
     // Check if this is the first user (should be promoted to admin)
+    // Soft-deleted users count on purpose: a deleted account must never make the next sign-up an admin
     const userCount = await prisma.user.count();
     const isFirstUser = userCount === 0;
     const role = isFirstUser || isAdminFromClaim ? 'admin' : 'user';
@@ -425,6 +451,7 @@ export class OIDCAuthProvider implements IAuthProvider {
         plexUsername: username,
         plexEmail: email || null,
         avatarUrl: avatarUrl || null,
+        authProvider: 'oidc',
         oidcProvider: providerName || 'unknown',
         registrationStatus: 'approved',
         lastLoginAt: new Date(),

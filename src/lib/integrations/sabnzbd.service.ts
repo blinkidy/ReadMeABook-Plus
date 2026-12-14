@@ -8,14 +8,32 @@ import { RMAB_USER_AGENT } from '@/lib/utils/user-agent';
 import https from 'https';
 import FormData from 'form-data';
 import { RMABLogger } from '@/lib/utils/logger';
+import { fetchDownloadSource, type SourceAuth } from '@/lib/integrations/download-source';
+import { newznabNzbName, nzbSourceUnreachableMessage } from '@/lib/integrations/nzb-filename';
+import type { IndexerServerType } from '@/lib/utils/indexer-server-type';
+import { urlForLog } from '@/lib/utils/prowlarr-url';
 import { PathMapper, PathMappingConfig } from '@/lib/utils/path-mapper';
+import { findCategory } from '@/lib/utils/download-category';
+import { parseSabCategories, sabCategoryFolder } from './sabnzbd-categories';
+import {
+  duplicateOfNewJob,
+  findExistingJob,
+  lookupNames,
+  nzbJobName,
+  resolveExistingJob,
+  type ExistingJob,
+  type HistoryQuery,
+  type ResolvedJob,
+} from './sabnzbd-duplicates';
 import {
   IDownloadClient,
   DownloadClientType,
   ProtocolType,
   DownloadInfo,
   DownloadStatus,
+  QueuedDeleteResult,
   AddDownloadOptions,
+  AddDownloadResult,
   ConnectionTestResult,
   DownloadSourceError,
 } from '../interfaces/download-client.interface';
@@ -26,8 +44,25 @@ export interface AddNZBOptions {
   category?: string;
   priority?: 'low' | 'normal' | 'high' | 'force';
   paused?: boolean;
-  /** Headers to include when fetching the NZB from the source URL */
-  sourceHeaders?: Record<string, string>;
+  /** Prowlarr credentials for fetching the NZB (key scoped to Prowlarr download hops) */
+  sourceAuth?: SourceAuth;
+  /** A retried grab: reuse the job an earlier, timed-out upload left in SABnzbd */
+  retry?: boolean;
+  /** Release title (from the indexer): the name an existing job is matched by, with a specific upload name */
+  releaseTitle?: string;
+}
+
+/** nzo_id to track, and whether it is a job SABnzbd already held (duplicate or retried add) */
+export interface AddNZBResult {
+  id: string;
+  alreadyInClient: boolean;
+  /** A held job that waits paused in SABnzbd's queue */
+  paused?: boolean;
+}
+
+/** Result for a job SABnzbd already held */
+function heldJob(job: ResolvedJob): AddNZBResult {
+  return job.paused ? { id: job.id, alreadyInClient: true, paused: true } : { id: job.id, alreadyInClient: true };
 }
 
 export interface NZBInfo {
@@ -103,6 +138,7 @@ export class SABnzbdService implements IDownloadClient {
   private baseUrl: string;
   private apiKey: string;
   private defaultCategory: string;
+  private categoryOwned: boolean;
   private defaultDownloadDir: string;
   private disableSSLVerify: boolean;
   private httpsAgent?: https.Agent;
@@ -114,11 +150,13 @@ export class SABnzbdService implements IDownloadClient {
     defaultCategory: string = 'readmeabook',
     defaultDownloadDir: string = '/downloads',
     disableSSLVerify: boolean = false,
-    pathMappingConfig?: PathMappingConfig
+    pathMappingConfig?: PathMappingConfig,
+    categoryOwned: boolean = true // false: the category already existed; never created or re-pathed
   ) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.apiKey = apiKey?.trim() || '';
     this.defaultCategory = defaultCategory;
+    this.categoryOwned = categoryOwned;
     this.defaultDownloadDir = defaultDownloadDir;
     this.disableSSLVerify = disableSSLVerify;
     this.pathMappingConfig = pathMappingConfig || { enabled: false, remotePath: '', localPath: '' };
@@ -236,7 +274,8 @@ export class SABnzbdService implements IDownloadClient {
    *
    * SABnzbd config structure:
    * - misc.complete_dir: The base folder where completed downloads are stored
-   * - categories: Object mapping category names to their settings (dir is relative to complete_dir)
+   * - categories: array of {name, dir, ...} with `*` first (dir is relative to complete_dir);
+   *   parsed by parseSabCategories, which throws on a list it can't read
    */
   async getConfig(): Promise<SABnzbdConfig> {
     const response = await this.client.get('/api', {
@@ -255,25 +294,16 @@ export class SABnzbdService implements IDownloadClient {
     // Extract complete_dir from misc section
     // This is where SABnzbd stores completed downloads before category subdirectories are applied
     const completeDir = config.misc?.complete_dir || '';
+    const categories = parseSabCategories(config.categories);
 
     logger.debug('SABnzbd config retrieved from API', {
       completeDir: completeDir || '(not configured)',
       downloadDir: config.misc?.download_dir || '(not set)',
-      categoryCount: Object.keys(config.categories || {}).length,
-      categories: Object.entries(config.categories || {}).map(([name, details]: [string, any]) => ({
-        name,
-        dir: details.dir || '(root)',
-      })),
+      categoryCount: categories.length,
+      categories: categories.map((c) => ({ name: c.name, dir: c.dir || '(root)' })),
     });
 
-    return {
-      version: config.version || '',
-      completeDir,
-      categories: Object.entries(config.categories || {}).map(([name, details]: [string, any]) => ({
-        name,
-        dir: details.dir || '',
-      })),
-    };
+    return { version: config.version || '', completeDir, categories };
   }
 
   /**
@@ -349,6 +379,10 @@ export class SABnzbdService implements IDownloadClient {
    * Called before every download to ensure path settings stay synchronized.
    */
   async ensureCategory(): Promise<void> {
+    if (!this.categoryOwned) {
+      logger.debug(`Category "${this.defaultCategory}" already existed in SABnzbd; left as is`);
+      return;
+    }
     try {
       logger.debug('ensureCategory() called - syncing category path with SABnzbd');
 
@@ -401,7 +435,8 @@ export class SABnzbdService implements IDownloadClient {
       });
 
       // Check if category exists and has the correct path
-      const existingCategory = config.categories.find(cat => cat.name === this.defaultCategory);
+      const existingName = findCategory(config.categories.map(cat => cat.name), this.defaultCategory);
+      const existingCategory = config.categories.find(cat => cat.name === existingName);
 
       logger.debug('Checking existing category', {
         categoryName: this.defaultCategory,
@@ -437,7 +472,7 @@ export class SABnzbdService implements IDownloadClient {
         logger.info(`Updating category "${this.defaultCategory}" path from "${existingCategory.dir || '(root)'}" to "${categoryPath || '(root)'}"`);
         logger.debug('SABnzbd API call: set_config (update category)', {
           section: 'categories',
-          keyword: this.defaultCategory,
+          keyword: existingCategory.name,
           oldDir: existingCategory.dir,
           newDir: categoryPath,
         });
@@ -446,7 +481,7 @@ export class SABnzbdService implements IDownloadClient {
           params: {
             mode: 'set_config',
             section: 'categories',
-            keyword: this.defaultCategory,
+            keyword: existingCategory.name,
             dir: categoryPath,
             output: 'json',
             apikey: this.apiKey,
@@ -477,7 +512,16 @@ export class SABnzbdService implements IDownloadClient {
    * @returns SABnzbd NZB ID (nzo_id)
    */
   async addNZB(url: string, options?: AddNZBOptions): Promise<string> {
-    logger.info(`Adding NZB from URL: ${url.substring(0, 150)}...`);
+    return (await this.addNZBJob(url, options)).id;
+  }
+
+  /**
+   * addNZB with duplicate handling (#329): a duplicate SABnzbd refuses, pauses or fails is
+   * resolved to the job it already holds (see sabnzbd-duplicates.ts), and a retried add
+   * reuses the job a timed-out upload left behind instead of uploading a second copy.
+   */
+  async addNZBJob(url: string, options?: AddNZBOptions): Promise<AddNZBResult> {
+    logger.info(`Adding NZB from URL: ${urlForLog(url)}`);
 
     const category = options?.category || this.defaultCategory;
 
@@ -493,20 +537,18 @@ export class SABnzbdService implements IDownloadClient {
     try {
       logger.info('Downloading NZB file from source URL...');
 
-      const nzbResponse = await axios.get(url, {
-        responseType: 'arraybuffer',
-        timeout: 30000,
-        maxRedirects: 5,
-        headers: {
-          'User-Agent': RMAB_USER_AGENT,
-          ...options?.sourceHeaders,
-        },
-        // Use the same SSL settings as the SABnzbd client if the NZB URL
-        // happens to be served over HTTPS with a self-signed cert
-        httpsAgent: url.startsWith('https') ? this.httpsAgent : undefined,
+      // Shared fetcher: follows redirects hop by hop and scopes the Prowlarr key to Prowlarr download hops
+      const source = await fetchDownloadSource(url, {
+        sourceAuth: options?.sourceAuth,
+        allowMagnet: false,
+        timeoutMs: 30000,
+        httpsAgent: this.httpsAgent,
       });
+      if (source.kind !== 'file') {
+        throw new Error('Download source did not return an NZB file');
+      }
 
-      nzbBuffer = Buffer.from(nzbResponse.data);
+      nzbBuffer = source.data;
 
       if (nzbBuffer.length === 0) {
         throw new Error('NZB file is empty (0 bytes)');
@@ -515,7 +557,7 @@ export class SABnzbdService implements IDownloadClient {
       logger.info(`Downloaded NZB file: ${nzbBuffer.length} bytes`);
 
       // Extract filename from Content-Disposition header, URL path, or use fallback
-      filename = this.extractNZBFilename(url, nzbResponse.headers['content-disposition']);
+      filename = this.extractNZBFilename(url, source.headers['content-disposition'] as string | undefined, options?.releaseTitle, options?.sourceAuth?.serverType);
     } catch (error) {
       if (axios.isAxiosError(error)) {
         const status = error.response?.status;
@@ -523,18 +565,33 @@ export class SABnzbdService implements IDownloadClient {
           throw new DownloadSourceError(
             `Grab failed: source returned HTTP ${status}`,
             status,
-            url,
+            urlForLog(url),
             error
           );
         }
-        if (error.code === 'ECONNREFUSED') {
-          throw new Error('Failed to download NZB file: Connection refused. Is Prowlarr running?');
-        }
-        if (error.code === 'ETIMEDOUT' || error.code === 'ENOTFOUND') {
-          throw new Error('Failed to download NZB file: Connection timed out. Check Prowlarr URL and network.');
-        }
+        const unreachable = nzbSourceUnreachableMessage(error.code, options?.sourceAuth?.serverType);
+        if (unreachable) throw new Error(unreachable);
       }
       throw error;
+    }
+
+    const jobName = nzbJobName(filename);
+    // A generic upload name (`download.nzb`, `api`) could name another book's job: never matched by it
+    const names = lookupNames(jobName, options?.releaseTitle);
+
+    // A Bull retry after a timed-out upload: SABnzbd may already hold the first try
+    if (options?.retry) {
+      const earlier = await findExistingJob(this, names, category);
+      if (earlier) {
+        try {
+          const held = await resolveExistingJob(earlier, this.pathMappingConfig);
+          logger.info(`Retried add: SABnzbd already holds "${earlier.item.name}" (${held.id}), not uploading it again`);
+          return heldJob(held);
+        } catch (error) {
+          // A finished job whose files are gone is no copy to reuse: upload as a first try would
+          logger.info(`Retried add: ${error instanceof Error ? error.message : String(error)}; uploading`);
+        }
+      }
     }
 
     // Upload NZB file content to SABnzbd via mode=addfile (multipart POST)
@@ -556,26 +613,54 @@ export class SABnzbdService implements IDownloadClient {
       maxContentLength: Infinity,
     });
 
-    if (response.data?.status === false) {
-      throw new Error(response.data.error || 'Failed to add NZB to SABnzbd');
-    }
-
     const nzbIds = response.data?.nzo_ids;
-    if (!nzbIds || nzbIds.length === 0) {
+    if (response.data?.status === false || !nzbIds || nzbIds.length === 0) {
+      // No error text is SABnzbd's plain "not added" answer, which a discarded duplicate gets
+      const existing = response.data?.error ? null : await this.findDuplicate(names, category);
+      if (existing) {
+        return heldJob(await resolveExistingJob(existing, this.pathMappingConfig));
+      }
+      if (response.data?.status === false) {
+        throw new Error(response.data.error || 'Failed to add NZB to SABnzbd');
+      }
       throw new Error('SABnzbd did not return an NZB ID');
     }
 
     const nzbId = nzbIds[0];
     logger.info(`Added NZB: ${nzbId}`);
 
-    return nzbId;
+    // Pause and Fail duplicate modes accept the add but set the new job aside
+    let existing: ExistingJob | null = null;
+    try {
+      existing = await duplicateOfNewJob(this, nzbId, names, category);
+    } catch (error) {
+      logger.warn(`Could not check whether SABnzbd set ${nzbId} aside as a duplicate; tracking it`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!existing) {
+      return { id: nzbId, alreadyInClient: false };
+    }
+    return heldJob(await resolveExistingJob(existing, this.pathMappingConfig));
+  }
+
+  /** Lookup after a refused add; a failed lookup keeps the refusal as it was. */
+  private async findDuplicate(names: string[], category: string) {
+    try {
+      return await findExistingJob(this, names, category);
+    } catch (error) {
+      logger.warn(`Could not look for an existing SABnzbd job named "${names.join('" or "')}"`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
   }
 
   /**
    * Extract a usable filename for the NZB upload.
    * Tries Content-Disposition header first, then URL path, then falls back to a default.
    */
-  private extractNZBFilename(url: string, contentDisposition?: string): string {
+  private extractNZBFilename(url: string, contentDisposition?: string, releaseTitle?: string, serverType?: IndexerServerType): string {
     // Try Content-Disposition header (e.g., 'attachment; filename="My.Audiobook.nzb"')
     if (contentDisposition) {
       const match = contentDisposition.match(/filename[*]?=(?:UTF-8''|"?)([^";]+)/i);
@@ -588,7 +673,9 @@ export class SABnzbdService implements IDownloadClient {
       }
     }
 
-    // Try extracting from URL path (before query params)
+    // A Newznab t=get link: the release title; else the URL path (before query params)
+    const newznabName = newznabNzbName(url, releaseTitle, serverType);
+    if (newznabName) return newznabName;
     try {
       const urlPath = new URL(url).pathname;
       const basename = urlPath.split('/').pop();
@@ -625,6 +712,18 @@ export class SABnzbdService implements IDownloadClient {
       return this.mapHistoryItemToNZBInfo(historyItem);
     }
 
+    // Older than the newest 100 rows, or archived (a duplicate RMAB took over): look it up by nzo_id
+    try {
+      for (const archive of [false, true]) {
+        const byId = (await this.queryHistory({ nzoIds: [nzbId], archive, limit: 20 })).find(item => item.nzbId === nzbId);
+        if (byId) {
+          return this.mapHistoryItemToNZBInfo(byId);
+        }
+      }
+    } catch (error) {
+      logger.debug(`History lookup by nzo_id failed for ${nzbId}`, { error: error instanceof Error ? error.message : String(error) });
+    }
+
     // Not found
     return null;
   }
@@ -659,10 +758,18 @@ export class SABnzbdService implements IDownloadClient {
    * Get download history
    */
   async getHistory(limit: number = 100): Promise<HistoryItem[]> {
+    return this.queryHistory({ limit });
+  }
+
+  /** History filtered by SABnzbd: name search (`*` wildcard), nzo_ids, or the archive */
+  async queryHistory(query: HistoryQuery): Promise<HistoryItem[]> {
     const response = await this.client.get('/api', {
       params: {
         mode: 'history',
-        limit,
+        limit: query.limit ?? 100,
+        ...(query.search ? { search: query.search } : {}),
+        ...(query.nzoIds?.length ? { nzo_ids: query.nzoIds.join(',') } : {}),
+        ...(query.archive ? { archive: 1 } : {}),
         output: 'json',
         apikey: this.apiKey,
       },
@@ -736,6 +843,31 @@ export class SABnzbdService implements IDownloadClient {
   }
 
   /**
+   * Cancel: queue delete with the job's files, never history. 'deleted' only when SABnzbd confirms
+   * it: its answer's nzo_ids name this job, or (an answer that names none, older versions) a re-read
+   * finds the job nowhere. Still queued after the delete: 'unconfirmed'; it had left the queue first
+   * (post-processing or history): 'not_queued'.
+   */
+  async deleteQueuedDownload(nzbId: string): Promise<QueuedDeleteResult> {
+    logger.info(`Deleting NZB from queue (cancel): ${nzbId}`);
+    const response = await this.client.get('/api', {
+      params: { mode: 'queue', name: 'delete', value: nzbId, del_files: '1', output: 'json', apikey: this.apiKey },
+    });
+    const data = response.data;
+    logger.info(`SABnzbd queue delete response: ${JSON.stringify(data)}`);
+
+    const deletedIds: unknown[] | null = Array.isArray(data?.nzo_ids) ? data.nzo_ids : null;
+    if (deletedIds?.includes(nzbId)) return 'deleted';
+    if (!deletedIds && data?.status === false) {
+      throw new Error(data.error || `Failed to delete NZB ${nzbId} from queue`);
+    }
+    if ((await this.getQueue()).some((item) => item.nzbId === nzbId)) return 'unconfirmed';
+    // It named the jobs it deleted, not this one: the job had left the queue
+    if (deletedIds) return 'not_queued';
+    return (await this.getNZB(nzbId)) ? 'not_queued' : 'deleted';
+  }
+
+  /**
    * Archive NZB from history (hides from main view but preserves for troubleshooting)
    * Note: SABnzbd's default behavior is to archive. Use archive=0 to permanently delete.
    */
@@ -787,9 +919,9 @@ export class SABnzbdService implements IDownloadClient {
 
   /**
    * Add a download via the unified interface.
-   * Delegates to addNZB with mapped options.
+   * Delegates to addNZBJob with mapped options.
    */
-  async addDownload(url: string, options?: AddDownloadOptions): Promise<string> {
+  async addDownload(url: string, options?: AddDownloadOptions): Promise<AddDownloadResult> {
     const priorityMap: Record<string, 'low' | 'normal' | 'high' | 'force'> = {
       low: 'low',
       normal: 'normal',
@@ -797,11 +929,14 @@ export class SABnzbdService implements IDownloadClient {
       force: 'force',
     };
 
-    return this.addNZB(url, {
+    // A job SABnzbd already held (duplicate or retried add) comes back with alreadyInClient true
+    return this.addNZBJob(url, {
       category: options?.category,
       priority: options?.priority ? priorityMap[options.priority] || 'normal' : undefined,
       paused: options?.paused,
-      sourceHeaders: options?.sourceHeaders,
+      sourceAuth: options?.sourceAuth,
+      retry: options?.retry,
+      releaseTitle: options?.releaseTitle,
     });
   }
 
@@ -840,9 +975,22 @@ export class SABnzbdService implements IDownloadClient {
     await this.archiveCompletedNZB(id);
   }
 
-  /** Not applicable for usenet clients */
+  /** SABnzbd's category names (its default `*` left out); throws when they can't be read */
   async getCategories(): Promise<string[]> {
-    return [];
+    try {
+      const config = await this.getConfig();
+      return config.categories.map((category) => category.name).filter((name) => name && name !== '*');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.error('Failed to get categories', { error: message });
+      throw new Error(`Failed to get SABnzbd categories: ${message}`);
+    }
+  }
+
+  /** The folder `category` writes jobs to, as SABnzbd sees it; null when unknown, throws when unreadable */
+  async getCategoryFolder(category: string): Promise<string | null> {
+    const config = await this.getConfig();
+    return sabCategoryFolder(config.completeDir, config.categories, category);
   }
 
   /** Not applicable for usenet clients */
@@ -927,7 +1075,11 @@ export class SABnzbdService implements IDownloadClient {
     } else if (statusLower.includes('repairing') || statusLower.includes('verifying')) {
       state = 'repairing';
     } else if (percent >= 1.0) {
-      state = 'completed';
+      // 100% in the queue is the tail of file assembly (and direct unpack). SABnzbd
+      // then moves the job to history for post-processing (Verifying, Repairing,
+      // Extracting, Moving, Running); only a Completed history slot has the final
+      // storage path, so this is not completion yet.
+      state = 'extracting';
     }
 
     return {

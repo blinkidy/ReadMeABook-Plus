@@ -7,6 +7,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, requireAdmin, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/db';
 import { RMABLogger } from '@/lib/utils/logger';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { refuseAccessRequest } from '@/lib/services/access-request-guard';
 
 const logger = RMABLogger.create('API.Admin.SearchTerms');
 
@@ -34,7 +36,9 @@ export async function PATCH(
         // Parse body
         let body;
         try {
-          body = await req.json();
+          const bodyResult = await readJsonBody(req);
+          if (!bodyResult.ok) return bodyResult.response;
+          body = bodyResult.data;
         } catch {
           return NextResponse.json(
             { error: 'BadRequest', message: 'Invalid JSON body' },
@@ -72,6 +76,12 @@ export async function PATCH(
           );
         }
 
+        if (triggerSearch) {
+          // An access request (#624) is never searched, downloaded or imported, in any status, for any role
+          const accessRefusal = await refuseAccessRequest(id);
+          if (accessRefusal) return accessRefusal;
+        }
+
         // Update custom search terms
         await prisma.request.update({
           where: { id },
@@ -96,6 +106,7 @@ export async function PATCH(
             data: {
               status: 'pending',
               errorMessage: null,
+              autoRerequestCount: 0, // a manual retry restarts the automatic re-request backoff
               updatedAt: new Date(),
             },
           });

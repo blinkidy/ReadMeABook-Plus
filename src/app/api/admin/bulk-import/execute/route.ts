@@ -4,29 +4,32 @@
  *
  * Queues manual imports for multiple audiobooks at once.
  * Reuses the same logic as the single manual import endpoint.
- * Admin-only.
+ * Admin-only. Every row is checked the same way before anything is written: an ASIN-shaped
+ * ASIN, not repeated in the call, a folder under a root, a book that resolves, not in the
+ * library, and no request by any user in IMPORT_BLOCKING_STATUSES.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, requireAdmin, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/db';
 import { getJobQueueService } from '@/lib/services/job-queue.service';
+import { BACKGROUND_IMPORT_PRIORITY } from '@/lib/services/organize-queue';
 import { RMABLogger } from '@/lib/utils/logger';
 import { AUDIO_EXTENSIONS } from '@/lib/constants/audio-formats';
-import { getAudibleService } from '@/lib/integrations/audible.service';
+import { approvalBypassMark, IMPORT_BLOCKING_STATUSES } from '@/lib/constants/request-statuses';
+import { BULK_IMPORT_REFUSAL } from '@/lib/constants/bulk-import';
+import { asinShaped } from '@/lib/utils/asin';
+import { getImportBlock, resolveBookByAsin, type ResolvedBook } from '@/lib/utils/bulk-import-checks';
+import { readJsonBody, BULK_IMPORT_JSON_BODY_LIMIT_BYTES } from '@/lib/utils/request-body';
 
 const logger = RMABLogger.create('API.Admin.BulkImport.Execute');
 
 const BOOKDROP_PATH = '/bookdrop';
 
-/** Statuses that indicate the request is actively being worked on. */
-const ACTIVE_STATUSES = ['searching', 'downloading', 'processing', 'awaiting_import'];
+/** Statuses a bulk import recycles (a status in IMPORT_BLOCKING_STATUSES refuses the row). */
+const RECYCLABLE_STATUSES = ['failed', 'warn', 'cancelled', 'denied'];
 
-/** Statuses that can be recycled for a new manual import. */
-const RECYCLABLE_STATUSES = [
-  'failed', 'warn', 'cancelled', 'denied', 'pending',
-  'awaiting_search', 'awaiting_approval',
-];
+const isBlockingStatus = (status: string) => (IMPORT_BLOCKING_STATUSES as readonly string[]).includes(status);
 
 interface ImportItem {
   folderPath: string;
@@ -68,7 +71,9 @@ export async function POST(request: NextRequest) {
         const pathModule = await import('path');
         const fs = await import('fs/promises');
 
-        const body = await request.json();
+        const bodyResult = await readJsonBody(request, { maxBytes: BULK_IMPORT_JSON_BODY_LIMIT_BYTES });
+        if (!bodyResult.ok) return bodyResult.response;
+        const body = bodyResult.data;
         const { imports } = body as { imports: ImportItem[] };
 
         if (!imports || !Array.isArray(imports) || imports.length === 0) {
@@ -101,12 +106,30 @@ export async function POST(request: NextRequest) {
         }
 
         const userId = req.user!.id;
-        const audibleService = getAudibleService();
         const jobQueue = getJobQueueService();
         const results: ImportResult[] = [];
 
-        for (const item of imports) {
-          const { folderPath, asin, audioFiles: itemAudioFiles } = item;
+        // Upper-cased ASIN per row (null when not ASIN-shaped), and how many rows name each one
+        const rawAsins = imports.map((entry) => (entry as Partial<ImportItem> | null)?.asin);
+        const rowAsins = rawAsins.map((raw) => (typeof raw === 'string' ? asinShaped(raw)?.toUpperCase() ?? null : null));
+        const asinCounts = new Map<string, number>();
+        for (const a of rowAsins) if (a) asinCounts.set(a, (asinCounts.get(a) ?? 0) + 1);
+
+        for (const [rowIndex, entry] of imports.entries()) {
+          const { folderPath, audioFiles: itemAudioFiles } = (entry ?? {}) as ImportItem;
+          const asin = rowAsins[rowIndex];
+
+          // A missing or malformed ASIN is refused before any lookup (#588)
+          if (!asin) {
+            const raw = rawAsins[rowIndex];
+            results.push({ folderPath, asin: typeof raw === 'string' ? raw : '', success: false, error: BULK_IMPORT_REFUSAL.invalidAsin });
+            continue;
+          }
+          // Every row naming a repeated ASIN is refused: none of them is the whole book
+          if (asinCounts.get(asin)! > 1) {
+            results.push({ folderPath, asin, success: false, error: BULK_IMPORT_REFUSAL.duplicate });
+            continue;
+          }
 
           try {
             // Validate path
@@ -142,58 +165,38 @@ export async function POST(request: NextRequest) {
               }
             }
 
-            // Resolve or create audiobook record
-            let audiobookId: string;
-            let existingBook = await prisma.audiobook.findFirst({
-              where: { audibleAsin: asin },
-            });
+            // Resolve the book: audiobooks row, then Audible cache, then a live lookup
+            let book: ResolvedBook | null;
+            try {
+              book = await resolveBookByAsin(asin);
+            } catch {
+              results.push({ folderPath, asin, success: false, error: BULK_IMPORT_REFUSAL.lookupFailed });
+              continue;
+            }
+            if (!book) {
+              results.push({ folderPath, asin, success: false, error: BULK_IMPORT_REFUSAL.notFound });
+              continue;
+            }
 
-            if (existingBook) {
-              audiobookId = existingBook.id;
-            } else {
-              // Try Audible cache, then Audnexus
-              const cached = await prisma.audibleCache.findUnique({ where: { asin } });
-              if (cached) {
-                const newBook = await prisma.audiobook.create({
-                  data: {
-                    audibleAsin: asin,
-                    title: cached.title,
-                    author: cached.author,
-                    coverArtUrl: cached.coverArtUrl,
-                    narrator: cached.narrator,
-                    status: 'pending',
-                  },
-                });
-                audiobookId = newBook.id;
-              } else {
-                try {
-                  const liveData = await audibleService.getAudiobookDetails(asin);
-                  if (!liveData) {
-                    results.push({ folderPath, asin, success: false, error: 'Audiobook not found' });
-                    continue;
-                  }
-                  const newBook = await prisma.audiobook.create({
-                    data: {
-                      audibleAsin: asin,
-                      title: liveData.title,
-                      author: liveData.author,
-                      coverArtUrl: liveData.coverArtUrl,
-                      narrator: liveData.narrator,
-                      series: liveData.series,
-                      seriesPart: liveData.seriesPart,
-                      seriesAsin: liveData.seriesAsin,
-                      year: liveData.releaseDate
-                        ? new Date(liveData.releaseDate).getFullYear() || undefined
-                        : undefined,
-                      status: 'pending',
-                    },
-                  });
-                  audiobookId = newBook.id;
-                } catch {
-                  results.push({ folderPath, asin, success: false, error: 'Failed to fetch audiobook details' });
-                  continue;
-                }
-              }
+            // The review screen's own checks, on the server: not in the library, no active request
+            const block = await getImportBlock(asin);
+            if (block.inLibrary) {
+              results.push({ folderPath, asin, success: false, error: BULK_IMPORT_REFUSAL.inLibrary });
+              continue;
+            }
+            if (block.hasActiveRequest) {
+              results.push({ folderPath, asin, success: false, error: BULK_IMPORT_REFUSAL.requested });
+              continue;
+            }
+
+            const audiobookId = book.audiobookId
+              ?? (await prisma.audiobook.create({ data: { ...book.newRecord!, status: 'pending' } })).id;
+
+            // Just before the write: an active request on ANY audiobooks row with this ASIN
+            // (audible_asin is not unique, so another user's request may sit on another row)
+            if ((await getImportBlock(asin)).hasActiveRequest) {
+              results.push({ folderPath, asin, success: false, error: BULK_IMPORT_REFUSAL.requested });
+              continue;
             }
 
             // Check for existing request and recycle or create
@@ -202,6 +205,7 @@ export async function POST(request: NextRequest) {
                 audiobookId,
                 type: 'audiobook',
                 deletedAt: null,
+                accessRequest: false, // an access request (#624) is never recycled into an import
               },
               orderBy: { createdAt: 'desc' },
             });
@@ -209,26 +213,47 @@ export async function POST(request: NextRequest) {
             let requestId: string;
 
             if (existingRequest) {
-              if (ACTIVE_STATUSES.includes(existingRequest.status)) {
-                results.push({ folderPath, asin, success: false, error: 'Already being processed' });
+              // Requested since the check above (this row's newest request)
+              if (isBlockingStatus(existingRequest.status)) {
+                results.push({ folderPath, asin, success: false, error: BULK_IMPORT_REFUSAL.requested });
                 continue;
               }
 
-              if (
-                RECYCLABLE_STATUSES.includes(existingRequest.status) ||
-                existingRequest.status === 'downloaded' ||
-                existingRequest.status === 'available'
-              ) {
-                await prisma.request.update({
-                  where: { id: existingRequest.id },
+              if (RECYCLABLE_STATUSES.includes(existingRequest.status)) {
+                // A failed import's Bull retry can wait behind the import cap: never queue a second one beside it (#629)
+                let queued: boolean;
+                try {
+                  queued = await jobQueue.hasQueuedImport(existingRequest.id);
+                } catch (checkError) {
+                  logger.error(`Bulk import could not check for a queued import: request=${existingRequest.id}`, { error: checkError instanceof Error ? checkError.message : String(checkError) });
+                  results.push({ folderPath, asin, success: false, error: 'Could not check whether an import for this book is already queued; try again' });
+                  continue;
+                }
+                if (queued) {
+                  results.push({ folderPath, asin, success: false, error: 'An import for this book is already queued or running' });
+                  continue;
+                }
+                // Another user's unapproved request is recorded as completed without approval
+                // (the importing admin's own request never is)
+                const bypass = existingRequest.userId !== userId
+                  ? approvalBypassMark('bulk_import', existingRequest.status)
+                  : null;
+                const { count } = await prisma.request.updateMany({
+                  where: { id: existingRequest.id, status: existingRequest.status, accessRequest: false }, // unchanged since it was read
                   data: {
                     status: 'processing',
                     progress: 100,
                     errorMessage: null,
                     importAttempts: 0,
+                    autoRerequestCount: 0, // a bulk import restarts the automatic re-request backoff
                     updatedAt: new Date(),
+                    ...(bypass ? { approvalBypassedBy: bypass } : {}),
                   },
                 });
+                if (count !== 1) {
+                  results.push({ folderPath, asin, success: false, error: 'Request changed while importing; try again' });
+                  continue;
+                }
                 requestId = existingRequest.id;
               } else {
                 const newReq = await prisma.request.create({
@@ -262,7 +287,9 @@ export async function POST(request: NextRequest) {
               normalizedPath,
               undefined,
               false,
-              itemAudioFiles && itemAudioFiles.length > 0 ? itemAudioFiles : undefined
+              itemAudioFiles && itemAudioFiles.length > 0 ? itemAudioFiles : undefined,
+              undefined,
+              { priority: BACKGROUND_IMPORT_PRIORITY } // a user's own import is taken before a batch
             );
 
             results.push({ folderPath, asin, success: true, requestId });

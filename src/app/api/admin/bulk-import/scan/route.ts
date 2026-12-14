@@ -12,7 +12,11 @@ import { prisma } from '@/lib/db';
 import { RMABLogger } from '@/lib/utils/logger';
 import { discoverAudiobooks, cleanSearchString } from '@/lib/utils/bulk-import-scanner';
 import { getAudibleService } from '@/lib/integrations/audible.service';
-import { findPlexMatch } from '@/lib/utils/audiobook-matcher';
+import { getImportBlock, loadImportRoots, isInMediaFolder } from '@/lib/utils/bulk-import-checks';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { catalogTitleFitsFolder, extractDigitAsinCandidate } from '@/lib/utils/bulk-import-asin';
+import { getConfigService } from '@/lib/services/config.service';
+import { getLanguageForRegion, type LanguageConfig } from '@/lib/constants/language-config';
 
 const logger = RMABLogger.create('API.Admin.BulkImport.Scan');
 
@@ -68,7 +72,9 @@ export async function POST(request: NextRequest) {
 
       let body: any;
       try {
-        body = await request.json();
+        const bodyResult = await readJsonBody(request);
+        if (!bodyResult.ok) return bodyResult.response;
+        body = bodyResult.data;
       } catch {
         return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
       }
@@ -124,7 +130,8 @@ export async function POST(request: NextRequest) {
               (progress) => {
                 send('progress', progress);
               },
-              abortController.signal
+              abortController.signal,
+              allowedRoots
             );
 
             if (audiobooks.length === 0) {
@@ -140,7 +147,10 @@ export async function POST(request: NextRequest) {
 
             // Phase 2: Match each audiobook against Audible
             const audibleService = getAudibleService();
+            const importRoots = await loadImportRoots();
             const results: any[] = [];
+            // Region language, read once, and only when a folder holds an all-digit ASIN candidate
+            let candidateLangConfig: LanguageConfig | null = null;
 
             for (let i = 0; i < audiobooks.length; i++) {
               if (abortController.signal.aborted) break;
@@ -157,6 +167,8 @@ export async function POST(request: NextRequest) {
               let match: any = null;
               let inLibrary = false;
               let hasActiveRequest = false;
+              // A confirmed all-digit candidate counts as an extracted ASIN; an unconfirmed one is never shown
+              let extractedAsin = book.extractedAsin;
 
               try {
                 // If the scanner extracted an ASIN directly from the folder name,
@@ -164,12 +176,31 @@ export async function POST(request: NextRequest) {
                 // keyword text search. Fall back to text search if the lookup fails.
                 if (book.extractedAsin) {
                   try {
-                    const asinResult = await audibleService.getAudiobookDetails(book.extractedAsin);
+                    const asinResult = await audibleService.getAudiobookDetails(book.extractedAsin, { fillSeries: false });
                     if (asinResult) {
                       match = asinResult;
                     }
                   } catch {
                     /* ASIN lookup failed — fall through to text search */
+                  }
+                } else {
+                  // An all-digit ASIN (older books use their ISBN-10) is only a candidate: it is a
+                  // direct match when the catalog title fits the folder name. Otherwise, as before,
+                  // the text search below runs on book.searchTerm.
+                  const candidate = extractDigitAsinCandidate(book.folderName);
+                  if (candidate) {
+                    try {
+                      const candidateResult = await audibleService.getAudiobookDetails(candidate, { fillSeries: false });
+                      if (candidateResult) {
+                        candidateLangConfig ??= getLanguageForRegion(await getConfigService().getAudibleRegion());
+                        if (catalogTitleFitsFolder(candidateResult.title, book.folderName, candidateLangConfig)) {
+                          match = candidateResult;
+                          extractedAsin = candidate;
+                        }
+                      }
+                    } catch {
+                      /* candidate lookup failed — fall through to text search */
+                    }
                   }
                 }
 
@@ -183,41 +214,18 @@ export async function POST(request: NextRequest) {
                   const textSearchTerm = book.extractedAsin
                     ? cleanSearchString(book.folderName)
                     : book.searchTerm;
-                  const searchResult = await audibleService.search(textSearchTerm);
+                  // The files are already on disk: match them in any language
+                  const searchResult = await audibleService.search(textSearchTerm, 1, { ignoreLanguageFilter: true });
                   if (searchResult.results.length > 0) {
                     match = searchResult.results[0];
                   }
                 }
 
                 if (match) {
-
-                  // Check library availability
-                  const plexMatch = await findPlexMatch({
-                    asin: match.asin,
-                    title: match.title,
-                    author: match.author,
-                    narrator: match.narrator,
-                  });
-                  inLibrary = plexMatch !== null;
-
-                  // Check for active requests
-                  if (!inLibrary) {
-                    const activeRequest = await prisma.request.findFirst({
-                      where: {
-                        audiobook: { audibleAsin: match.asin },
-                        type: 'audiobook',
-                        status: {
-                          in: [
-                            'pending', 'searching', 'downloading', 'processing',
-                            'awaiting_search', 'awaiting_import', 'awaiting_approval',
-                            'downloaded', 'available',
-                          ],
-                        },
-                        deletedAt: null,
-                      },
-                    });
-                    hasActiveRequest = activeRequest !== null;
-                  }
+                  // In the library, else an active request by any user (the import refuses both)
+                  const block = await getImportBlock(match.asin);
+                  inLibrary = block.inLibrary;
+                  hasActiveRequest = !inLibrary && block.hasActiveRequest;
                 }
               } catch (searchError) {
                 logger.warn(
@@ -235,7 +243,7 @@ export async function POST(request: NextRequest) {
                 audioFileCount: book.audioFileCount,
                 totalSizeBytes: book.totalSizeBytes,
                 metadataSource: book.metadataSource,
-                extractedAsin: book.extractedAsin,
+                extractedAsin,
                 searchTerm: book.searchTerm,
                 audioFiles: book.audioFiles,
                 match: match
@@ -250,6 +258,8 @@ export async function POST(request: NextRequest) {
                   : null,
                 inLibrary,
                 hasActiveRequest,
+                // Delivered files: the review screen offers no Change match on them
+                inMediaFolder: await isInMediaFolder(book.folderPath, book.audioFiles, importRoots),
               };
 
               results.push(result);

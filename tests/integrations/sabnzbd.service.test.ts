@@ -127,7 +127,7 @@ describe('SABnzbdService', () => {
     // Mock getConfig for ensureCategory (called before adding NZB)
     clientMock.get
       .mockResolvedValueOnce({
-        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { books: { dir: '' } } } },
+        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { '*': { dir: '' }, books: { dir: '' } } } },
       });
     // Mock NZB file download (global axios.get)
     axiosMock.get.mockResolvedValueOnce({
@@ -153,7 +153,7 @@ describe('SABnzbdService', () => {
     // Mock getConfig for ensureCategory (called before adding NZB)
     clientMock.get
       .mockResolvedValueOnce({
-        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { readmeabook: { dir: '' } } } },
+        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { '*': { dir: '' }, readmeabook: { dir: '' } } } },
       });
     // Mock NZB file download
     axiosMock.get.mockResolvedValueOnce({
@@ -380,7 +380,7 @@ describe('SABnzbdService', () => {
     expect(extracting.state).toBe('extracting');
   });
 
-  it('maps completed status when percentage is 100', () => {
+  it('maps a 100 percent queue item to extracting, not completed', () => {
     const service = new SABnzbdService('http://sab', 'key');
     const progress = service.getDownloadProgress({
       nzbId: 'nzb-7',
@@ -394,14 +394,80 @@ describe('SABnzbdService', () => {
       priority: 'Normal',
     });
 
-    expect(progress.state).toBe('completed');
+    expect(progress.state).toBe('extracting');
     expect(progress.percent).toBe(1);
+  });
+
+  it('reports completed only once history says Completed, with its storage path', async () => {
+    // 100% in the queue is the tail of file assembly. SAB then moves the job to history,
+    // where post-processing (Verifying, Repairing, Extracting, Moving, Running) is reported;
+    // only a Completed history slot is done and has the final path.
+    const finalPath = '/downloads/readmeabook/Post Processing Book';
+    let historyStatus: string | null = null; // null: still in the queue
+    clientMock.get.mockImplementation(async (_url: string, config: { params: { mode: string } }) => {
+      if (config.params.mode === 'queue') {
+        return {
+          data: {
+            queue: {
+              slots: historyStatus !== null ? [] : [{
+                nzo_id: 'nzb-pp',
+                filename: 'Post Processing Book',
+                mb: '100',
+                mbleft: '0',
+                percentage: '100',
+                status: 'Downloading',
+                timeleft: '0:00:00',
+                cat: 'readmeabook',
+              }],
+            },
+          },
+        };
+      }
+      if (config.params.mode === 'history') {
+        return {
+          data: {
+            history: {
+              slots: historyStatus === null ? [] : [{
+                nzo_id: 'nzb-pp',
+                name: 'Post Processing Book',
+                category: 'readmeabook',
+                status: historyStatus,
+                bytes: '104857600',
+                // Even a known path must not complete the job before SAB says Completed.
+                storage: historyStatus === 'Extracting' ? '' : finalPath,
+                completed: historyStatus === 'Completed' ? '1700000000' : '0',
+              }],
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected SABnzbd mode: ${config.params.mode}`);
+    });
+
+    const service = new SABnzbdService('http://sab', 'key');
+
+    // Still in the queue at 100%: keep monitoring, there is no path to organize yet.
+    const assembling = await service.getDownload('nzb-pp');
+    expect(assembling).toMatchObject({ status: 'processing', progress: 1 });
+    expect(assembling?.downloadPath).toBeUndefined();
+
+    // Post-processing in history: neither completed nor failed, so the monitor keeps polling.
+    for (const status of ['Extracting', 'Moving']) {
+      historyStatus = status;
+      const postProcessing = await service.getDownload('nzb-pp');
+      expect(postProcessing, status).not.toBeNull();
+      expect(['completed', 'failed'], status).not.toContain(postProcessing?.status);
+    }
+
+    historyStatus = 'Completed';
+    const done = await service.getDownload('nzb-pp');
+    expect(done).toMatchObject({ status: 'completed', downloadPath: finalPath });
   });
 
   it('creates the default category when missing', async () => {
     clientMock.get
       .mockResolvedValueOnce({
-        data: { config: { version: '1', misc: { complete_dir: '/mnt/usenet/complete' }, categories: {} } },
+        data: { config: { version: '1', misc: { complete_dir: '/mnt/usenet/complete' }, categories: { '*': { dir: '' } } } },
       })
       .mockResolvedValueOnce({ data: { status: true } });
 
@@ -428,7 +494,7 @@ describe('SABnzbdService', () => {
         config: {
           version: '1',
           misc: { complete_dir: '/mnt/usenet/complete' },
-          categories: { readmeabook: { dir: '/downloads' } },
+          categories: { '*': { dir: '' }, readmeabook: { dir: '/downloads' } },
         },
       },
     });
@@ -444,7 +510,7 @@ describe('SABnzbdService', () => {
     // Mock getConfig for ensureCategory, then the upload failure
     clientMock.get
       .mockResolvedValueOnce({
-        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { readmeabook: { dir: '' } } } },
+        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { '*': { dir: '' }, readmeabook: { dir: '' } } } },
       });
     axiosMock.get.mockResolvedValueOnce({
       data: Buffer.from('fake-nzb-content'),
@@ -463,7 +529,7 @@ describe('SABnzbdService', () => {
     // Mock getConfig for ensureCategory, then the upload with empty IDs
     clientMock.get
       .mockResolvedValueOnce({
-        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { readmeabook: { dir: '' } } } },
+        data: { config: { version: '1', misc: { complete_dir: '/downloads' }, categories: { '*': { dir: '' }, readmeabook: { dir: '' } } } },
       });
     axiosMock.get.mockResolvedValueOnce({
       data: Buffer.from('fake-nzb-content'),
@@ -575,7 +641,7 @@ describe('SABnzbdService', () => {
             config: {
               version: '1',
               misc: { complete_dir: '/downloads' },
-              categories: {},
+              categories: { '*': { dir: '' } },
             },
           },
         })
@@ -599,7 +665,7 @@ describe('SABnzbdService', () => {
             config: {
               version: '1',
               misc: { complete_dir: '/mnt/usenet/complete' },
-              categories: {},
+              categories: { '*': { dir: '' } },
             },
           },
         })
@@ -627,7 +693,7 @@ describe('SABnzbdService', () => {
             config: {
               version: '1',
               misc: { complete_dir: '/mnt/usenet/complete' },
-              categories: {},
+              categories: { '*': { dir: '' } },
             },
           },
         })
@@ -655,7 +721,7 @@ describe('SABnzbdService', () => {
             config: {
               version: '1',
               misc: { complete_dir: '/mnt/usenet/complete' },
-              categories: {},
+              categories: { '*': { dir: '' } },
             },
           },
         })
@@ -694,7 +760,7 @@ describe('SABnzbdService', () => {
             config: {
               version: '1',
               misc: { complete_dir: '/mnt/usenet/complete' },
-              categories: { readmeabook: { dir: '/old/path' } },
+              categories: { '*': { dir: '' }, readmeabook: { dir: '/old/path' } },
             },
           },
         })
@@ -722,7 +788,7 @@ describe('SABnzbdService', () => {
           config: {
             version: '4.0.0',
             misc: { complete_dir: '/mnt/usenet/complete' },
-            categories: { test: { dir: 'test-dir' } },
+            categories: { '*': { dir: '' }, test: { dir: 'test-dir' } },
           },
         },
       });
@@ -731,7 +797,7 @@ describe('SABnzbdService', () => {
       const config = await service.getConfig();
 
       expect(config.completeDir).toBe('/mnt/usenet/complete');
-      expect(config.categories).toEqual([{ name: 'test', dir: 'test-dir' }]);
+      expect(config.categories).toEqual([{ name: '*', dir: '' }, { name: 'test', dir: 'test-dir' }]);
     });
 
     it('returns complete_dir via getCompleteDir helper', async () => {
@@ -740,7 +806,7 @@ describe('SABnzbdService', () => {
           config: {
             version: '4.0.0',
             misc: { complete_dir: '/var/usenet/done' },
-            categories: {},
+            categories: { '*': { dir: '' } },
           },
         },
       });
@@ -758,7 +824,7 @@ describe('SABnzbdService', () => {
             config: {
               version: '4.0.0',
               misc: {}, // No complete_dir
-              categories: {},
+              categories: { '*': { dir: '' } },
             },
           },
         })
@@ -782,7 +848,7 @@ describe('SABnzbdService', () => {
             config: {
               version: '1',
               misc: { complete_dir: 'D:\\Usenet\\Complete' },
-              categories: {},
+              categories: { '*': { dir: '' } },
             },
           },
         })

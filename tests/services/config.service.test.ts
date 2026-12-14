@@ -81,6 +81,35 @@ describe('ConfigurationService', () => {
     );
   });
 
+  it('writes setManyAtomic updates in one transaction, encrypting where asked', async () => {
+    prismaMock.configuration.upsert.mockImplementation((args: unknown) => args);
+    prismaMock.$transaction.mockResolvedValue([]);
+
+    const { ConfigurationService } = await import('@/lib/services/config.service');
+    const service = new ConfigurationService();
+
+    await service.setManyAtomic([
+      { key: 'oidc.client_secret', value: 'secret', encrypted: true },
+      { key: 'oidc.issuer_url', value: 'https://auth.example' },
+    ]);
+
+    expect(prismaMock.$transaction).toHaveBeenCalledTimes(1);
+    const writes = prismaMock.$transaction.mock.calls[0][0];
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toMatchObject({ where: { key: 'oidc.client_secret' }, create: { value: 'enc:secret', encrypted: true } });
+    expect(writes[1]).toMatchObject({ where: { key: 'oidc.issuer_url' }, create: { value: 'https://auth.example', encrypted: false } });
+  });
+
+  it('rethrows when the setManyAtomic transaction fails', async () => {
+    prismaMock.configuration.upsert.mockImplementation((args: unknown) => args);
+    prismaMock.$transaction.mockRejectedValue(new Error('deadlock'));
+
+    const { ConfigurationService } = await import('@/lib/services/config.service');
+    const service = new ConfigurationService();
+
+    await expect(service.setManyAtomic([{ key: 'a', value: '1' }])).rejects.toThrow('deadlock');
+  });
+
   it('returns default Audible region when not configured', async () => {
     prismaMock.configuration.findUnique.mockResolvedValue(null);
 
@@ -89,6 +118,17 @@ describe('ConfigurationService', () => {
     const region = await service.getAudibleRegion();
 
     expect(region).toBe(DEFAULT_AUDIBLE_REGION);
+  });
+
+  it.each([
+    ['absent', false, null],
+    ['"false"', false, { key: 'audible.language_filter', value: 'false', encrypted: false }],
+    ['"true"', true, { key: 'audible.language_filter', value: 'true', encrypted: false }],
+  ])('reads the Audible language filter: key %s -> %s', async (_label, expected, row) => {
+    prismaMock.configuration.findUnique.mockResolvedValue(row);
+
+    const { ConfigurationService } = await import('@/lib/services/config.service');
+    expect(await new ConfigurationService().getAudibleLanguageFilter()).toBe(expected);
   });
 
   it('returns decrypted values for a category', async () => {

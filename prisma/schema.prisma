@@ -63,6 +63,11 @@ model User {
   // Session invalidation (set when login token is revoked to force-logout active sessions)
   sessionsInvalidatedAt DateTime? @map("sessions_invalidated_at")
 
+  // Discord identity link: Discord user ID (snowflake), set only by an admin; null = not linked.
+  // Cleared when the user is deleted. Resolved to an account only through resolveDiscordActor;
+  // listed (admin only) by GET /api/admin/users.
+  discordUserId String? @unique @map("discord_user_id")
+
   // Soft delete support
   deletedAt DateTime? @map("deleted_at")
   deletedBy String?   @map("deleted_by") // Admin user ID who deleted this user
@@ -196,6 +201,9 @@ model Audiobook {
 
   // Audiobookshelf integration (alternative to Plex)
   absItemId String? @map("abs_item_id") // Audiobookshelf item ID
+  // ASIN of that item when Audiobookshelf matched it to another edition (#325a). Written only by the
+  // library scans (follow-library-asin.ts); shown on request cards and lists. Ownership never reads it.
+  libraryAsin String? @map("library_asin")
 
   // File hash for accurate library matching (SHA256 of sorted audio filenames)
   filesHash String? @map("files_hash") @db.Text
@@ -235,18 +243,41 @@ model Request {
   importAttempts   Int       @default(0) @map("import_attempts")
   maxImportRetries Int       @default(5) @map("max_import_retries")
   ebookAutoRetryCount Int?   @map("ebook_auto_retry_count")
+  autoRerequestCount Int     @default(0) @map("auto_rerequest_count") // Automatic re-requests after a failure with no new block (backoff step); user requests and retries reset it to 0
   lastSearchAt     DateTime? @map("last_search_at")
   customSearchTerms String?  @map("custom_search_terms") @db.Text
   lastImportAt     DateTime? @map("last_import_at")
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
   completedAt      DateTime? @map("completed_at")
+  // When the request was cancelled (#228). Set by every cancel; meaningful only while status = 'cancelled'.
+  // NULL on a cancelled request = cancelled before this field existed: the cancelled-download cleanup never
+  // touches those. No default on purpose: a default would fill old rows on upgrade.
+  cancelledAt      DateTime? @map("cancelled_at")
   releaseDate      DateTime? @map("release_date") @db.Date // Book release date (copied from Audnexus on creation). Used by skip-unreleased-auto-search gate.
 
   // Request type: 'audiobook' (default) or 'ebook'
   // Ebook requests are created automatically when an audiobook is organized (if ebook downloads enabled)
   type             String    @default("audiobook") // 'audiobook' | 'ebook'
   parentRequestId  String?   @map("parent_request_id") // Links ebook request to originating audiobook request
+  // Ebook files this request put in the library (#497): [{ path, size, sha256, placedAt }], written only when
+  // the import copied the file (placeFile 'copied'); [] when the import found it already there. NULL = no record
+  // (imported before this field existed, or never imported). A request delete removes only these files.
+  placedEbookFiles Json?     @map("placed_ebook_files")
+  // Set when the request left awaiting_approval/denied/cancelled without an approval (`<path>:<fromStatus>`,
+  // e.g. asin_match:awaiting_approval, manual_import:denied, bulk_import:cancelled); the approve route and a
+  // manual import that names the request clear it. NULL = no record (approved, or before this field existed).
+  approvalBypassedBy String? @map("approval_bypassed_by")
+  // Discord messages showing this request (#231): [{ kind: 'public' | 'dm' | 'approval', channelId, messageId }].
+  // Written only while the Discord bot runs, for requests made in Discord ([] when no message could be posted).
+  // NULL = not made in Discord (or before this field existed): no cards, no Discord DMs.
+  discordCards     Json?     @map("discord_cards")
+  // Marked Explicit (#542): the requester or an admin sets it, only an admin clears it. In ABS mode the delivery step
+  // turns on the ABS item's Explicit flag (never off). Kept by a re-request and a reported-issue Replace.
+  explicit         Boolean   @default(false)
+  // Access request (#624): a manual request for a book already in the library while ABS requester tags are on.
+  // Never searched or downloaded; approval makes it available and tags the requester. Left out of reads by default (db.ts).
+  accessRequest    Boolean   @default(false) @map("access_request")
 
   // Soft delete support
   deletedAt DateTime? @map("deleted_at")
@@ -325,7 +356,10 @@ model DownloadHistory {
   downloadClient   String?   @map("download_client") // qbittorrent, sabnzbd, direct (HTTP download for ebooks)
   downloadClientId String?   @map("download_client_id")
   downloadStatus   String?   @map("download_status")
-  // Status values: queued, downloading, completed, failed, stalled
+  // Status values: queued, downloading, completed, failed, stalled, removed (gone from the client)
+  // true = RMAB's add created the torrent; false = it was already in the client (never removed
+  // or changed by RMAB); null = recorded before this field existed (resolved from the client's added time)
+  addedByRmab      Boolean?  @map("added_by_rmab")
   downloadError    String?   @map("download_error") @db.Text
   downloadPath     String?   @map("download_path") @db.Text
   startedAt        DateTime? @map("started_at")
@@ -555,6 +589,9 @@ model ApiToken {
   lastUsedAt  DateTime? @map("last_used_at")
   expiresAt   DateTime? @map("expires_at") // null = never expires
   createdAt   DateTime  @default(now()) @map("created_at")
+  // May call the request approve route (approve only). Set once at create, on an admin's own
+  // token; honoured only while api_tokens.allow_request_approval is 'true'.
+  canApproveRequests Boolean @default(false) @map("can_approve_requests")
 
   // Relations
   createdBy User @relation("CreatedApiTokens", fields: [createdById], references: [id], onDelete: Cascade)
@@ -690,6 +727,7 @@ model WatchedSeries {
   seriesTitle   String    @map("series_title")
   coverArtUrl   String?   @map("cover_art_url") @db.Text
   lastCheckedAt DateTime? @map("last_checked_at")
+  newReleasesSince DateTime? @map("new_releases_since") // null = entire catalog; set = only books released from this day on
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 
@@ -709,6 +747,7 @@ model WatchedAuthor {
   authorName    String    @map("author_name")
   coverArtUrl   String?   @map("cover_art_url") @db.Text
   lastCheckedAt DateTime? @map("last_checked_at")
+  newReleasesSince DateTime? @map("new_releases_since") // null = entire catalog; set = only books released from this day on
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 

@@ -12,7 +12,9 @@ const prismaMock = createPrismaMock();
 const requireAuthMock = vi.hoisted(() => vi.fn());
 const requireAdminMock = vi.hoisted(() => vi.fn());
 const configServiceMock = vi.hoisted(() => ({
+  get: vi.fn(),
   setMany: vi.fn(),
+  setManyAtomic: vi.fn(),
   clearCache: vi.fn(),
 }));
 const audibleServiceMock = vi.hoisted(() => ({
@@ -35,9 +37,8 @@ const downloadClientManagerMock = vi.hoisted(() => ({
   testConnection: vi.fn(),
 }));
 
-vi.mock('@/lib/db', () => ({
-  prisma: prismaMock,
-}));
+vi.mock('@/lib/db', () => ({ prisma: prismaMock }));
+vi.mock('@/lib/integrations/indexer-server-detect', () => ({ detectIndexerServer: vi.fn(async () => ({ serverType: 'prowlarr', answered: true })) }));
 
 vi.mock('@/lib/middleware/auth', () => ({
   requireAuth: requireAuthMock,
@@ -81,6 +82,7 @@ vi.mock('@/lib/services/encryption.service', () => ({
   getEncryptionService: () => ({
     encrypt: (value: string) => `enc-${value}`,
     decrypt: (value: string) => value.replace('enc-', ''),
+    isEncryptedFormat: (value: string) => typeof value === 'string' && value.startsWith('enc-'),
   }),
 }));
 
@@ -350,7 +352,7 @@ describe('Admin settings core routes', () => {
     const payload = await response.json();
 
     expect(payload.success).toBe(true);
-    expect(configServiceMock.setMany).toHaveBeenCalled();
+    expect(configServiceMock.setManyAtomic).toHaveBeenCalled();
   });
 
   it('updates ebook settings', async () => {
@@ -377,12 +379,42 @@ describe('Admin settings core routes', () => {
     expect(jobQueueMock.addAudibleRefreshJob).toHaveBeenCalled();
   });
 
+  it('accepts the Italy Audible region and triggers refresh', async () => {
+    const request = { json: vi.fn().mockResolvedValue({ region: 'it' }) };
+
+    const { PUT } = await import('@/app/api/admin/settings/audible/route');
+    const response = await PUT(request as any);
+    const payload = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(payload.success).toBe(true);
+    expect(configServiceMock.setMany).toHaveBeenCalledWith([
+      expect.objectContaining({ key: 'audible.region', value: 'it' }),
+    ]);
+    expect(jobQueueMock.addAudibleRefreshJob).toHaveBeenCalled();
+  });
+
+  it('rejects an unknown Audible region', async () => {
+    const request = { json: vi.fn().mockResolvedValue({ region: 'xx' }) };
+
+    const { PUT } = await import('@/app/api/admin/settings/audible/route');
+    const response = await PUT(request as any);
+    const payload = await response.json();
+
+    expect(response.status).toBe(400);
+    expect(payload.success).toBe(false);
+    expect(payload.error).toContain('fr, it');
+    expect(configServiceMock.setMany).not.toHaveBeenCalled();
+    expect(jobQueueMock.addAudibleRefreshJob).not.toHaveBeenCalled();
+  });
+
   it('updates Audiobookshelf settings', async () => {
     const request = {
       json: vi.fn().mockResolvedValue({
         serverUrl: 'http://abs',
         apiToken: 'token',
         libraryId: 'lib',
+        ebookLibraryId: 'ebook-lib',
         triggerScanAfterImport: true,
       }),
     };
@@ -392,7 +424,10 @@ describe('Admin settings core routes', () => {
     const payload = await response.json();
 
     expect(payload.success).toBe(true);
-    expect(configServiceMock.setMany).toHaveBeenCalled();
+    expect(configServiceMock.setMany).toHaveBeenCalledWith(expect.arrayContaining([
+      { key: 'audiobookshelf.library_id', value: 'lib' },
+      { key: 'audiobookshelf.ebook_library_id', value: 'ebook-lib' },
+    ]));
   });
 });
 

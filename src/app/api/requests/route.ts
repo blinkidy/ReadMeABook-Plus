@@ -7,9 +7,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { prisma } from '@/lib/db';
 import { z } from 'zod';
+import { errorForLog, zodIssueDetails } from '@/lib/utils/zod-validation';
 import { RMABLogger } from '@/lib/utils/logger';
 import { createRequestForUser } from '@/lib/services/request-creator.service';
 import { COMPLETED_STATUSES } from '@/lib/constants/request-statuses';
+import { readJsonBody } from '@/lib/utils/request-body';
+import { hidePlacementRecord } from '@/lib/services/request-detail-query';
+import { stripProwlarrKeyFromResults } from '@/lib/services/download-selection-guard';
+import { withLibraryDisplayAll } from '@/lib/services/library/library-display';
+import { isExplicitMarkOn } from '@/lib/services/audiobookshelf/explicit-flag';
 
 const logger = RMABLogger.create('API.Requests');
 
@@ -26,6 +32,8 @@ const CreateRequestSchema = z.object({
     releaseDate: z.string().optional(),
     rating: z.number().nullable().optional(),
   }),
+  /** Mark the request Explicit (#542): Audiobookshelf mode flags the book when it arrives; ignored while the setting is off */
+  explicit: z.boolean().optional(),
   mediaType: z.enum(['audiobook', 'epub']).optional().default('audiobook'),
 }).refine((data) => data.mediaType === 'epub' || !!data.audiobook.asin, {
   message: 'ASIN is required for audiobook requests',
@@ -46,8 +54,10 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const body = await req.json();
-      const { audiobook, mediaType } = CreateRequestSchema.parse(body);
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) return bodyResult.response;
+      const body = bodyResult.data;
+      const { audiobook, explicit, mediaType } = CreateRequestSchema.parse(body);
 
       const skipAutoSearch = req.nextUrl.searchParams.get('skipAutoSearch') === 'true';
 
@@ -58,7 +68,7 @@ export async function POST(request: NextRequest) {
         narrator: audiobook.narrator,
         description: audiobook.description,
         coverArtUrl: audiobook.coverArtUrl,
-      }, { skipAutoSearch, bypassIgnore: true, mediaType });
+      }, { skipAutoSearch, bypassIgnore: true, mediaType, explicit: explicit === true && (await isExplicitMarkOn()) });
 
       if (!result.success) {
         const statusMap: Record<string, { error: string; status: number }> = {
@@ -67,6 +77,7 @@ export async function POST(request: NextRequest) {
           duplicate: { error: 'DuplicateRequest', status: 409 },
           user_not_found: { error: 'UserNotFound', status: 404 },
           ignored: { error: 'Ignored', status: 409 },
+          access_unavailable: { error: 'AccessUnavailable', status: 409 },
         };
         const mapped = statusMap[result.reason] || { error: 'RequestError', status: 500 };
         return NextResponse.json(
@@ -77,16 +88,16 @@ export async function POST(request: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        request: result.request,
+        request: hidePlacementRecord(result.request),
       }, { status: 201 });
     } catch (error) {
-      logger.error('Failed to create request', { error: error instanceof Error ? error.message : String(error) });
+      logger.error('Failed to create request', { error: errorForLog(error) });
 
       if (error instanceof z.ZodError) {
         return NextResponse.json(
           {
             error: 'ValidationError',
-            details: error.errors,
+            details: zodIssueDetails(error),
           },
           { status: 400 }
         );
@@ -173,11 +184,12 @@ export async function GET(request: NextRequest) {
       const requests = await prisma.request.findMany({
         where,
         include: {
-          audiobook: true,
+          audiobook: { omit: { libraryAsin: false } }, // read by the library overlay (#325a)
           user: {
             select: { id: true, plexUsername: true },
           },
         },
+        omit: { accessRequest: false }, // #624: sent only when true
         orderBy: { createdAt: 'desc' },
         take: limit + 1, // fetch one extra to determine if there's a next page
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
@@ -187,12 +199,28 @@ export async function GET(request: NextRequest) {
       const page = hasNextPage ? requests.slice(0, limit) : requests;
       const nextCursor = hasNextPage ? page[page.length - 1].id : null;
 
-      const enriched = page.map(r => {
+      // A followed audiobook request shows the linked library item (#325a); one query per page
+      const shown = (await withLibraryDisplayAll(page)).map(r => {
         const isCompleted = COMPLETED_STATUSES.includes(r.status as typeof COMPLETED_STATUSES[number]);
         const downloadAvailable = isCompleted && !!r.audiobook?.filePath;
         const audiobook = r.audiobook ? { ...r.audiobook, filePath: undefined } : r.audiobook;
-        return { ...r, audiobook, downloadAvailable };
+        // Stored release picks are internal (they can carry source credentials); admins only
+        const selectedTorrent = isAdmin ? r.selectedTorrent : undefined;
+        // The ebook placement record (absolute library paths, #497) is for the request delete only;
+        // the approval record (#232) and the Discord message references are server-side only
+        return {
+          ...r,
+          selectedTorrent,
+          audiobook,
+          downloadAvailable,
+          placedEbookFiles: undefined,
+          approvalBypassedBy: undefined,
+          discordCards: undefined,
+          accessRequest: r.accessRequest ? true : undefined,
+        };
       });
+      // An admin's page carries stored picks: they go out without the indexer key
+      const enriched = isAdmin ? await stripProwlarrKeyFromResults(shown) : shown;
 
       // ── Accurate counts per group (always scoped to ownership/type filter) ──
       const countWhere = { ...baseWhere };
@@ -229,7 +257,7 @@ export async function GET(request: NextRequest) {
         count: enriched.length,
       });
     } catch (error) {
-      logger.error('Failed to get requests', { error: error instanceof Error ? error.message : String(error) });
+      logger.error('Failed to get requests', { error: errorForLog(error) });
       return NextResponse.json(
         { error: 'FetchError', message: 'Failed to fetch requests' },
         { status: 500 }

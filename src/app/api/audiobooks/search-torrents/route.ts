@@ -10,12 +10,17 @@ import { requireAuth, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { getProwlarrService } from '@/lib/integrations/prowlarr.service';
 import { rankTorrents } from '@/lib/utils/ranking-algorithm';
 import { groupIndexersByCategories, getGroupDescription } from '@/lib/utils/indexer-grouping';
+import { addGroupSearch, logSearchSummary, newSearchStats, recordFailure, searchFailureSummary } from '@/lib/utils/indexer-search-failures';
 import { getLanguageForRegion } from '@/lib/constants/language-config';
 import type { AudibleRegion } from '@/lib/types/audible';
 import { z } from 'zod';
+import { errorForLog, zodIssueDetails } from '@/lib/utils/zod-validation';
 import { RMABLogger } from '@/lib/utils/logger';
 import { cleanIndexerSearchTitle } from '@/lib/utils/search-title';
 import { AUDIO_CODEC_PENALTY_KEY, parseAudioCodecPenalty } from '@/lib/utils/audio-codec';
+import { denyWithoutInteractiveSearchAccess } from '@/lib/middleware/interactive-search-access';
+import { stripProwlarrKeyFromResults } from '@/lib/services/download-selection-guard';
+import { readJsonBody } from '@/lib/utils/request-body';
 
 const logger = RMABLogger.create('API.AudiobookSearch');
 const MAX_RANKED_RESULTS = 100;
@@ -24,6 +29,7 @@ const SearchSchema = z.object({
   title: z.string(),
   author: z.string(),
   asin: z.string().optional(), // Optional ASIN for runtime-based size scoring
+  exactTitle: z.boolean().optional(), // the user edited the title: sent as given, no fallback queries (#316)
 });
 
 /**
@@ -40,8 +46,13 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const body = await req.json();
-      const { title, author, asin } = SearchSchema.parse(body);
+      const accessDenied = await denyWithoutInteractiveSearchAccess(req.user.id);
+      if (accessDenied) return accessDenied;
+
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) return bodyResult.response;
+      const body = bodyResult.data;
+      const { title, author, asin, exactTitle } = SearchSchema.parse(body);
       const searchTitle = cleanIndexerSearchTitle(title);
 
       // Get enabled indexers from configuration
@@ -94,24 +105,30 @@ export async function POST(request: NextRequest) {
       // Search Prowlarr for each group and combine results
       const prowlarr = await getProwlarrService();
       const allResults = [];
+      const searchStats = newSearchStats(); // failed searches are reported, not taken for "nothing found" (#522)
 
       for (let i = 0; i < groups.length; i++) {
         const group = groups[i];
         logger.debug(`Searching group ${i + 1}/${groups.length}: ${getGroupDescription(group)}`);
+        const groupStats = newSearchStats();
 
         try {
           const groupResults = await prowlarr.searchWithVariations(searchTitle, author, {
             categories: group.categories,
             indexerIds: group.indexerIds,
-          });
+          }, { exactTitle: exactTitle === true }, groupStats);
 
           logger.debug(`Group ${i + 1} returned ${groupResults.length} results`);
           allResults.push(...groupResults);
         } catch (error) {
           logger.error(`Group ${i + 1} search failed: ${error instanceof Error ? error.message : 'Unknown error'}`);
+          recordFailure(groupStats, '(whole group)', error);
           // Continue with other groups even if one fails
         }
+        addGroupSearch(searchStats, groupStats, getGroupDescription(group), logger);
       }
+      logSearchSummary(logger, searchStats);
+      const searchFailures = searchFailureSummary(searchStats);
 
       const results = allResults;
       logger.info(`Found ${results.length} total results from ${groups.length} group${groups.length > 1 ? 's' : ''}`);
@@ -119,6 +136,7 @@ export async function POST(request: NextRequest) {
       if (results.length === 0) {
         return NextResponse.json({
           success: true,
+          searchFailures,
           results: [],
           truncated: false,
           rawCount: 0,
@@ -220,7 +238,8 @@ export async function POST(request: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        results: resultsWithRank,
+        searchFailures,
+        results: await stripProwlarrKeyFromResults(resultsWithRank),
         truncated,
         rawCount: results.length,
         message: limitedRankedResults.length > 0
@@ -228,13 +247,13 @@ export async function POST(request: NextRequest) {
           : 'No results found',
       });
     } catch (error) {
-      logger.error('Failed to search for torrents', { error: error instanceof Error ? error.message : String(error) });
+      logger.error('Failed to search for torrents', { error: errorForLog(error) });
 
       if (error instanceof z.ZodError) {
         return NextResponse.json(
           {
             error: 'ValidationError',
-            details: error.errors,
+            details: zodIssueDetails(error),
           },
           { status: 400 }
         );

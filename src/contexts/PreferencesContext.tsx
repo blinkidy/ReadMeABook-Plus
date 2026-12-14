@@ -10,6 +10,7 @@ import React, { createContext, useContext, useState, useEffect, ReactNode } from
 interface Preferences {
   cardSize: number; // 1-9, default 5
   squareCovers: boolean; // true = square (1:1), false = rectangle (2:3)
+  hideLibraryAvailable?: boolean;
   hideAvailable?: boolean; // legacy combined toggle, migrated to the two below
   hideAudiobookAvailable: boolean; // true = hide titles already owned as an audiobook
   hideEbookAvailable: boolean; // true = hide titles already owned as an ebook
@@ -24,6 +25,10 @@ interface PreferencesContextType {
   setHideAudiobookAvailable: (enabled: boolean) => void;
   hideEbookAvailable: boolean;
   setHideEbookAvailable: (enabled: boolean) => void;
+  hideLibraryAvailable: boolean;
+  setHideLibraryAvailable: (enabled: boolean) => void;
+  /** True once the stored preferences have been read (pages that fetch by a preference wait for it). */
+  hydrated: boolean;
 }
 
 const PreferencesContext = createContext<PreferencesContextType | undefined>(undefined);
@@ -58,6 +63,8 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
   const [squareCovers, setSquareCoversState] = useState<boolean>(DEFAULT_PREFERENCES.squareCovers);
   const [hideAudiobookAvailable, setHideAudiobookAvailableState] = useState<boolean>(DEFAULT_PREFERENCES.hideAudiobookAvailable);
   const [hideEbookAvailable, setHideEbookAvailableState] = useState<boolean>(DEFAULT_PREFERENCES.hideEbookAvailable);
+  const [hideLibraryAvailable, setHideLibraryAvailableState] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
 
   // Load preferences from localStorage on mount
   useEffect(() => {
@@ -80,6 +87,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
         const { hideAudiobookAvailable: hideAB, hideEbookAvailable: hideEB } = resolveHideToggles(preferences);
         setHideAudiobookAvailableState(hideAB);
         setHideEbookAvailableState(hideEB);
+        setHideLibraryAvailableState(preferences.hideLibraryAvailable ?? preferences.hideAvailable ?? false);
       }
     } catch (error) {
       console.error('Failed to load preferences from localStorage:', error);
@@ -88,6 +96,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       setHideAudiobookAvailableState(DEFAULT_PREFERENCES.hideAudiobookAvailable);
       setHideEbookAvailableState(DEFAULT_PREFERENCES.hideEbookAvailable);
     }
+    setHydrated(true);
   }, []);
 
   // Update card size in state and localStorage
@@ -159,6 +168,18 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const setHideLibraryAvailable = (enabled: boolean) => {
+    setHideLibraryAvailableState(enabled);
+    try {
+      const stored = localStorage.getItem(STORAGE_KEY);
+      const preferences: Preferences = stored ? JSON.parse(stored) : { ...DEFAULT_PREFERENCES };
+      preferences.hideLibraryAvailable = enabled;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(preferences));
+    } catch (error) {
+      console.error('Failed to save preferences to localStorage:', error);
+    }
+  };
+
   // Listen for storage changes in other tabs (cross-tab sync)
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -177,6 +198,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
           const { hideAudiobookAvailable: hideAB, hideEbookAvailable: hideEB } = resolveHideToggles(preferences);
           setHideAudiobookAvailableState(hideAB);
           setHideEbookAvailableState(hideEB);
+          setHideLibraryAvailableState(preferences.hideLibraryAvailable ?? preferences.hideAvailable ?? false);
         } catch (error) {
           console.error('Failed to parse preferences from storage event:', error);
         }
@@ -191,6 +213,9 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
 
   return (
     <PreferencesContext.Provider value={{
+      hydrated,
+      hideLibraryAvailable,
+      setHideLibraryAvailable,
       cardSize,
       setCardSize,
       squareCovers,

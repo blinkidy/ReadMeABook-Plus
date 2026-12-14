@@ -15,13 +15,25 @@ import { authenticatedFetcher, fetchWithAuth } from '@/lib/utils/api';
 import { useToast } from '@/components/ui/Toast';
 import { AudiobookDetailsModal } from '@/components/audiobooks/AudiobookDetailsModal';
 import { BlockedReleasesChip } from './BlockedReleasesChip';
+import { useExplicitMarkEnabled } from '@/lib/hooks/useExplicitMark';
+import { BulkActionBar } from './BulkActionBar';
+import { SelectPageCheckbox, SelectRowCheckbox } from './SelectionCheckbox';
+import { useRequestSelection } from './useRequestSelection';
+import { useBulkRun } from './useBulkRun';
+import { requestPhase, requestPhaseText } from '@/lib/constants/request-statuses';
+import { AccessRequestPill, ExplicitPill } from '@/components/requests/EbookPill';
+import { DeleteRequestMessage, deleteResultToast } from './DeleteRequestMessage';
 
 interface RecentRequest {
   requestId: string;
-  title: string;
+  title: string; // requested: every row action uses it
   author: string;
+  displayTitle?: string; // shown: the library's edition of a followed request (#325a)
+  displayAuthor?: string;
   asin?: string | null;
+  libraryAsin?: string | null; // effective library ASIN: View details shows that edition (#325)
   status: string;
+  progress?: number;
   type?: 'audiobook' | 'ebook';
   userId: string;
   user: string;
@@ -32,6 +44,9 @@ interface RecentRequest {
   downloadAttempts?: number;
   customSearchTerms?: string | null;
   blockedCount?: number;
+  explicit?: boolean; // #542
+  accessRequest?: boolean; // book already in the library: delete removes the row only
+  inLibrary?: boolean; // bulk delete leaves these alone (#212)
 }
 
 interface User {
@@ -51,6 +66,13 @@ interface RecentRequestsTableProps {
   ebookSidecarEnabled?: boolean;
   annasArchiveBaseUrl?: string;
 }
+
+// Shown even with the ebook sidecar off: earlier ebook requests stay listed
+const TYPE_OPTIONS = [
+  { value: 'all', label: 'All Types' },
+  { value: 'audiobook', label: 'Audiobooks' },
+  { value: 'ebook', label: 'Ebooks' },
+];
 
 const STATUS_OPTIONS = [
   { value: 'all', label: 'All Statuses' },
@@ -115,6 +137,17 @@ function getStatusBadge(status: string) {
   );
 }
 
+/** What a processing request is doing, under its badge (#216). */
+function PhaseLine({ status, progress }: { status: string; progress?: number }) {
+  const phase = requestPhase(status, progress);
+  if (!phase) return null;
+  return (
+    <div className="mt-1 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
+      {requestPhaseText(phase)}
+    </div>
+  );
+}
+
 function SortIcon({ field, currentSort, currentOrder }: { field: SortField; currentSort: SortField; currentOrder: SortOrder }) {
   if (field !== currentSort) {
     return (
@@ -141,6 +174,7 @@ function getInitialParams(): {
   pageSize: number;
   search: string;
   status: string;
+  type: string;
   userId: string;
   sortBy: SortField;
   sortOrder: SortOrder;
@@ -151,6 +185,7 @@ function getInitialParams(): {
       pageSize: 25,
       search: '',
       status: 'all',
+      type: 'all',
       userId: '',
       sortBy: 'createdAt',
       sortOrder: 'desc',
@@ -162,6 +197,7 @@ function getInitialParams(): {
     pageSize: parseInt(params.get('pageSize') || '25', 10),
     search: params.get('search') || '',
     status: params.get('status') || 'all',
+    type: params.get('type') || 'all',
     userId: params.get('userId') || '',
     sortBy: (params.get('sortBy') || 'createdAt') as SortField,
     sortOrder: (params.get('sortOrder') || 'desc') as SortOrder,
@@ -170,6 +206,7 @@ function getInitialParams(): {
 
 export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveBaseUrl = 'https://annas-archive.gl' }: RecentRequestsTableProps) {
   const toast = useToast();
+  const explicitMarkOn = useExplicitMarkEnabled(); // the Explicit pill and menu item (#542)
 
   // Get initial filter state from URL (only evaluated once due to lazy init)
   const [initialParams] = useState(getInitialParams);
@@ -178,6 +215,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
   const [searchInput, setSearchInput] = useState(initialParams.search);
   const [debouncedSearch, setDebouncedSearch] = useState(initialParams.search);
   const [status, setStatus] = useState(initialParams.status);
+  const [type, setType] = useState(initialParams.type);
   const [userId, setUserId] = useState(initialParams.userId);
   const [sortBy, setSortBy] = useState<SortField>(initialParams.sortBy);
   const [sortOrder, setSortOrder] = useState<SortOrder>(initialParams.sortOrder);
@@ -191,20 +229,26 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
   const [selectedRequest, setSelectedRequest] = useState<{
     id: string;
     title: string;
+    accessRequest?: boolean;
   } | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isFetchingEbook, setIsFetchingEbook] = useState(false);
 
   // View Details modal state
   const [viewDetailsAsin, setViewDetailsAsin] = useState<string | null>(null);
+  const [viewDetailsRequestId, setViewDetailsRequestId] = useState<string | null>(null);
   const [viewDetailsStatus, setViewDetailsStatus] = useState<string | null>(null);
 
   // Build API URL with current local filters
-  const apiUrl = `/api/admin/requests?page=${page}&pageSize=${pageSize}&search=${encodeURIComponent(debouncedSearch)}&status=${status}&userId=${userId}&sortBy=${sortBy}&sortOrder=${sortOrder}`;
+  const apiUrl = `/api/admin/requests?page=${page}&pageSize=${pageSize}&search=${encodeURIComponent(debouncedSearch)}&status=${encodeURIComponent(status)}&type=${encodeURIComponent(type)}&userId=${encodeURIComponent(userId)}&sortBy=${encodeURIComponent(sortBy)}&sortOrder=${encodeURIComponent(sortOrder)}`;
+
+  // Bulk actions (#212): a new list URL clears the selection; auto-refresh pauses while anything is selected or running
+  const selection = useRequestSelection(apiUrl);
+  const bulkRun = useBulkRun();
 
   // Fetch requests with SWR
   const { data, error, isLoading } = useSWR<RequestsResponse>(apiUrl, authenticatedFetcher, {
-    refreshInterval: 10000,
+    refreshInterval: selection.count > 0 || bulkRun.running ? 0 : 10000,
     keepPreviousData: true, // Keep showing old data while fetching new data to prevent layout shifts
   });
 
@@ -217,6 +261,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
     pageSize: number;
     search: string;
     status: string;
+    type: string;
     userId: string;
     sortBy: string;
     sortOrder: string;
@@ -227,6 +272,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
     if (params.pageSize !== 25) urlParams.set('pageSize', String(params.pageSize));
     if (params.search) urlParams.set('search', params.search);
     if (params.status !== 'all') urlParams.set('status', params.status);
+    if (params.type !== 'all') urlParams.set('type', params.type);
     if (params.userId) urlParams.set('userId', params.userId);
     if (params.sortBy !== 'createdAt') urlParams.set('sortBy', params.sortBy);
     if (params.sortOrder !== 'desc') urlParams.set('sortOrder', params.sortOrder);
@@ -245,6 +291,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
       pageSize,
       search: debouncedSearch,
       status,
+      type,
       userId,
       sortBy,
       sortOrder,
@@ -254,7 +301,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
       lastSyncedUrl.current = newUrl;
       window.history.replaceState(null, '', newUrl);
     }
-  }, [page, pageSize, debouncedSearch, status, userId, sortBy, sortOrder, buildUrlString]);
+  }, [page, pageSize, debouncedSearch, status, type, userId, sortBy, sortOrder, buildUrlString]);
 
   // Handle browser back/forward navigation
   useEffect(() => {
@@ -266,6 +313,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
       setSearchInput(newSearch);
       setDebouncedSearch(newSearch);
       setStatus(params.get('status') || 'all');
+      setType(params.get('type') || 'all');
       setUserId(params.get('userId') || '');
       setSortBy((params.get('sortBy') || 'createdAt') as SortField);
       setSortOrder((params.get('sortOrder') || 'desc') as SortOrder);
@@ -292,6 +340,10 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
     switch (key) {
       case 'status':
         setStatus(value as string);
+        setPage(1);
+        break;
+      case 'type':
+        setType(value as string);
         setPage(1);
         break;
       case 'userId':
@@ -321,20 +373,22 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
     setSearchInput('');
     setDebouncedSearch('');
     setStatus('all');
+    setType('all');
     setUserId('');
     setPage(1);
   };
 
-  const hasActiveFilters = debouncedSearch || status !== 'all' || userId;
+  const hasActiveFilters = debouncedSearch || status !== 'all' || type !== 'all' || userId;
 
   // Action handlers
-  const handleViewDetails = (asin: string, requestStatus?: string) => {
+  const handleViewDetails = (asin: string, requestId: string, requestStatus?: string) => {
     setViewDetailsAsin(asin);
+    setViewDetailsRequestId(requestId);
     setViewDetailsStatus(requestStatus || null);
   };
 
   const handleDeleteClick = (requestId: string, title: string) => {
-    setSelectedRequest({ id: requestId, title });
+    setSelectedRequest({ id: requestId, title, accessRequest: requests.find((r) => r.requestId === requestId)?.accessRequest === true });
     setShowDeleteConfirm(true);
   };
 
@@ -355,6 +409,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
         const errorData = await response.json();
         throw new Error(errorData.message || 'Failed to delete request');
       }
+      const result = await response.json().catch(() => null);
 
       // Refresh the requests list
       await mutate(apiUrl);
@@ -363,7 +418,9 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
 
       setShowDeleteConfirm(false);
       setSelectedRequest(null);
-      toast.success('Request deleted successfully');
+      const done = deleteResultToast(result); // what the server's answer says was done
+      if (done.kind === 'warning') toast.warning(done.text, 10000);
+      else toast.success(done.text);
     } catch (error) {
       console.error('[Admin] Failed to delete request:', error);
       toast.error(`Failed to delete request: ${error instanceof Error ? error.message : 'Unknown error'}`);
@@ -409,12 +466,19 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
         body: JSON.stringify({ action: 'cancel' }),
       });
 
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.message || 'Failed to cancel request');
+        throw new Error(data.message || 'Failed to cancel request');
       }
 
-      toast.success('Request cancelled');
+      // The server says what happened to the download (removed, kept to seed, ...); a download it
+      // could not remove is a warning, not a success
+      const message = data.message || 'Request cancelled';
+      if (data.download === 'retry_later' || data.download === 'not_removed') {
+        toast.warning(message);
+      } else {
+        toast.success(message);
+      }
       await mutate(apiUrl);
     } catch (error) {
       console.error('[Admin] Failed to cancel request:', error);
@@ -474,25 +538,23 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
     }
   };
 
-  // Render loading state
-  if (isLoading && !data) {
+  // Render loading and error states; a bulk run keeps its bar (progress, Stop, result) through both
+  if ((isLoading && !data) || error) {
     return (
-      <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-8">
-        <div className="flex items-center justify-center">
-          <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
+      <>
+        <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-8">
+          {error ? (
+            <div className="text-center text-red-600 dark:text-red-400">
+              Failed to load requests. Please try again.
+            </div>
+          ) : (
+            <div className="flex items-center justify-center">
+              <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div>
+            </div>
+          )}
         </div>
-      </div>
-    );
-  }
-
-  // Render error state
-  if (error) {
-    return (
-      <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 p-8">
-        <div className="text-center text-red-600 dark:text-red-400">
-          Failed to load requests. Please try again.
-        </div>
-      </div>
+        <BulkActionBar rows={data?.requests ?? []} listReady={false} selection={selection} run={bulkRun} listKey={apiUrl} />
+      </>
     );
   }
 
@@ -505,12 +567,13 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
   const endIndex = Math.min(page * pageSize, total);
 
   return (
+    <>
     <div className="bg-white dark:bg-gray-800 rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
       {/* Filter Bar */}
       <div className="p-4 border-b border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50">
-        <div className="flex flex-col sm:flex-row gap-3">
-          {/* Search Input */}
-          <div className="flex-1 relative">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap gap-3">
+          {/* Search Input (wraps the filters onto a second line rather than shrinking below 240px) */}
+          <div className="flex-1 relative sm:min-w-[240px]">
             <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
               <svg className="h-5 w-5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
@@ -532,6 +595,20 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
             className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm min-w-[160px]"
           >
             {STATUS_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+
+          {/* Type Filter */}
+          <select
+            value={type}
+            onChange={(e) => updateFilter('type', e.target.value)}
+            aria-label="Filter by type"
+            className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm min-w-[140px]"
+          >
+            {TYPE_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
               </option>
@@ -595,6 +672,9 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
             <table className="w-full">
               <thead className="bg-gray-50 dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700">
                 <tr>
+                  <th className="w-10 px-3 py-3">
+                    <SelectPageCheckbox pageIds={requests.map((r) => r.requestId)} selection={selection} disabled={bulkRun.running} />
+                  </th>
                   <th
                     className="px-6 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
                     onClick={() => handleSort('title')}
@@ -649,13 +729,16 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
                 {requests.map((request) => (
                   <tr
                     key={request.requestId}
-                    className="hover:bg-gray-50 dark:hover:bg-gray-900/50 transition-colors"
+                    className={`transition-colors ${selection.ids.has(request.requestId) ? 'bg-blue-50/70 dark:bg-blue-900/20 hover:bg-blue-100/70 dark:hover:bg-blue-900/30' : 'hover:bg-gray-50 dark:hover:bg-gray-900/50'}`}
                   >
+                    <td className="w-10 px-3 py-4">
+                      <SelectRowCheckbox id={request.requestId} title={request.displayTitle ?? request.title} selection={selection} disabled={bulkRun.running} />
+                    </td>
                     <td className="px-6 py-4">
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="text-sm font-medium text-gray-900 dark:text-gray-100">
-                            {request.title}
+                            {request.displayTitle ?? request.title}
                           </span>
                           {request.type === 'ebook' && (
                             <span
@@ -679,6 +762,8 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
                               Custom Search
                             </span>
                           )}
+                          {explicitMarkOn && request.explicit && request.type !== 'ebook' && <ExplicitPill />}
+                          {request.accessRequest === true && request.type !== 'ebook' && <AccessRequestPill />}
                           {(request.blockedCount ?? 0) > 0 && (
                             <BlockedReleasesChip
                               requestId={request.requestId}
@@ -688,10 +773,15 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
                           )}
                         </div>
                         <div className="text-sm text-gray-500 dark:text-gray-400">
-                          {request.author}
+                          {request.displayAuthor ?? request.author}
                         </div>
                         {request.errorMessage && (request.status === 'failed' || request.status === 'warn') && (
                           <div className="text-xs text-red-600 dark:text-red-400 mt-1">
+                            {request.errorMessage}
+                          </div>
+                        )}
+                        {request.errorMessage && (request.status === 'downloaded' || request.status === 'available') && (
+                          <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">
                             {request.errorMessage}
                           </div>
                         )}
@@ -700,7 +790,10 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
                     <td className="px-6 py-4 text-sm text-gray-900 dark:text-gray-100">
                       {request.user}
                     </td>
-                    <td className="px-6 py-4">{getStatusBadge(request.status)}</td>
+                    <td className="px-6 py-4">
+                      {getStatusBadge(request.status)}
+                      <PhaseLine status={request.status} progress={request.progress} />
+                    </td>
                     <td className="px-6 py-4 text-sm text-gray-500 dark:text-gray-400">
                       {formatDistanceToNow(new Date(request.createdAt), { addSuffix: true })}
                     </td>
@@ -720,20 +813,23 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
                           status: request.status,
                           type: request.type,
                           asin: request.asin,
+                          accessRequest: request.accessRequest,
                           torrentUrl: request.torrentUrl,
                           downloadAttempts: request.downloadAttempts,
                           customSearchTerms: request.customSearchTerms,
+                          explicit: request.explicit,
                         }}
+                        showExplicit={explicitMarkOn}
                         onDelete={handleDeleteClick}
                         onManualSearch={handleManualSearch}
                         onCancel={handleCancel}
                         onRetryDownload={handleRetryDownload}
-                        onViewDetails={(asin) => handleViewDetails(asin, request.status)}
+                        onViewDetails={(asin) => handleViewDetails(asin, request.requestId, request.status)}
                         onFetchEbook={handleFetchEbook}
                         onSearchTermsUpdated={() => mutate(apiUrl)}
                         ebookSidecarEnabled={ebookSidecarEnabled}
                         annasArchiveBaseUrl={annasArchiveBaseUrl}
-                        isLoading={isDeleting || isFetchingEbook}
+                        isLoading={isDeleting || isFetchingEbook || bulkRun.running}
                       />
                     </td>
                   </tr>
@@ -852,23 +948,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
       <ConfirmDialog
         isOpen={showDeleteConfirm}
         title="Delete Request?"
-        message={
-          selectedRequest ? (
-            <div>
-              <p className="mb-3">
-                This will delete the request for &quot;{selectedRequest.title}&quot; and:
-              </p>
-              <ul className="list-disc list-inside space-y-1 text-sm">
-                <li>Remove the request (allowing it to be re-requested)</li>
-                <li>Delete files from the media directory</li>
-                <li>Keep torrent seeding if time remaining</li>
-              </ul>
-              <p className="mt-3 font-semibold">Are you sure?</p>
-            </div>
-          ) : (
-            ''
-          )
-        }
+        message={selectedRequest ? <DeleteRequestMessage title={selectedRequest.title} accessRequest={selectedRequest.accessRequest} /> : ''}
         confirmLabel={isDeleting ? 'Deleting...' : 'Delete'}
         cancelLabel="Cancel"
         confirmVariant="danger"
@@ -880,6 +960,7 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
       {viewDetailsAsin && (
         <AudiobookDetailsModal
           asin={viewDetailsAsin}
+          libraryAsin={requests.find((r) => r.requestId === viewDetailsRequestId)?.libraryAsin ?? null}
           isOpen={!!viewDetailsAsin}
           onClose={() => {
             setViewDetailsAsin(null);
@@ -887,8 +968,14 @@ export function RecentRequestsTable({ ebookSidecarEnabled = false, annasArchiveB
           }}
           isAvailable={viewDetailsStatus === 'available' || viewDetailsStatus === 'completed'}
           requestStatus={viewDetailsStatus}
+          requestId={viewDetailsRequestId}
+          requestedByUserId={requests.find((r) => r.requestId === viewDetailsRequestId)?.userId ?? null}
+          requestExplicit={requests.find((r) => r.requestId === viewDetailsRequestId)?.explicit === true}
+          accessRequest={requests.find((r) => r.requestId === viewDetailsRequestId)?.accessRequest === true}
         />
       )}
     </div>
+    <BulkActionBar rows={requests} selection={selection} run={bulkRun} listKey={apiUrl} />
+    </>
   );
 }

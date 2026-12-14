@@ -5,10 +5,21 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, requireAdmin, AuthenticatedRequest } from '@/lib/middleware/auth';
-import { prisma } from '@/lib/db';
-import { getJobQueueService } from '@/lib/services/job-queue.service';
+import { rejectedSelectionResponse, selectionFailureResponse } from '@/lib/services/download-selection-guard';
+import { approvalMessage, decideRequestApproval } from '@/lib/services/request-approval.service';
+import { keptClaimStatus } from '@/lib/services/request-approval-start';
+import {
+  approvalOutcome,
+  auditTokenApproval,
+  isTokenCaller,
+  thrownApprovalOutcome,
+  tokenApprovalRefusal,
+  type TokenApprovalOutcome,
+} from '@/lib/services/api-token-approval';
 import { RMABLogger } from '@/lib/utils/logger';
 import { z } from 'zod';
+import { errorForLog, zodIssueDetails } from '@/lib/utils/zod-validation';
+import { readJsonBody } from '@/lib/utils/request-body';
 
 const logger = RMABLogger.create('API.Admin.Requests.Approve');
 
@@ -19,7 +30,9 @@ const ApprovalActionSchema = z.object({
 
 /**
  * POST /api/admin/requests/[id]/approve
- * Approve or deny a request in 'awaiting_approval' status
+ * Approve or deny a request in 'awaiting_approval' status (shared approval service).
+ * An API token caller (opt-in, see api-token-approval.ts) may only approve, with no release in
+ * the body; each token decision or refusal writes one warn audit line.
  */
 export async function POST(
   request: NextRequest,
@@ -27,6 +40,12 @@ export async function POST(
 ) {
   return requireAuth(request, async (req: AuthenticatedRequest) => {
     return requireAdmin(req, async () => {
+      const tokenCaller = isTokenCaller(req);
+      let requestId: string | undefined;
+      let bodyUnreadable = false;
+      const audit = (outcome: TokenApprovalOutcome, status: string | null) => {
+        if (tokenCaller) auditTokenApproval({ requestId, outcome, status, token: req.apiToken, adminId: req.user?.sub });
+      };
       try {
         if (!req.user) {
           return NextResponse.json(
@@ -36,278 +55,96 @@ export async function POST(
         }
 
         const { id } = await params;
-        const body = await request.json();
+        requestId = id;
+        const bodyResult = await readJsonBody(request).catch((error: unknown) => {
+          bodyUnreadable = true;
+          throw error;
+        });
+        if (!bodyResult.ok) {
+          audit('invalid_body', null);
+          return bodyResult.response;
+        }
+        const body = bodyResult.data;
 
         // Validate action and optional admin-selected torrent
-        const { action, selectedTorrent: adminSelectedTorrent } = ApprovalActionSchema.parse(body);
+        const { action, selectedTorrent } = ApprovalActionSchema.parse(body);
 
-        // Fetch the request
-        const existingRequest = await prisma.request.findUnique({
-          where: { id },
-          include: {
-            audiobook: true,
-            user: {
-              select: {
-                id: true,
-                plexUsername: true,
-              },
-            },
-          },
+        // Token callers: approve only, never a named release (checked before any row is read)
+        const refusal = tokenCaller ? tokenApprovalRefusal({ action, selectedTorrent }) : null;
+        if (refusal) {
+          audit(refusal.reason === 'deny' ? 'refused_deny' : 'refused_release', null);
+          return NextResponse.json({ error: refusal.error, message: refusal.message }, { status: refusal.status });
+        }
+
+        const result = await decideRequestApproval({
+          requestId: id,
+          action,
+          adminId: req.user.sub,
+          adminSelectedTorrent: tokenCaller ? undefined : selectedTorrent,
+          via: tokenCaller ? 'api_token' : 'web',
         });
-
-        if (!existingRequest) {
-          return NextResponse.json(
-            { error: 'NotFound', message: 'Request not found' },
-            { status: 404 }
-          );
+        if (tokenCaller) {
+          const { outcome, status } = approvalOutcome(result);
+          audit(outcome, status);
         }
 
-        // Validate request is in 'awaiting_approval' status
-        if (existingRequest.status !== 'awaiting_approval') {
-          return NextResponse.json(
-            {
-              error: 'InvalidStatus',
-              message: `Request is not awaiting approval (current status: ${existingRequest.status})`,
-              currentStatus: existingRequest.status,
-            },
-            { status: 400 }
-          );
-        }
-
-        // Update request based on action
-        if (action === 'approve') {
-          const jobQueue = getJobQueueService();
-          const isEbookRequest = existingRequest.type === 'ebook';
-
-          // Use admin-provided torrent (from admin interactive search) or fall back to user's pre-selected torrent.
-          // The stored selection may carry `fallbackCandidates` (close-scoring
-          // alternatives saved at request time) — split them out so the download
-          // job can fall back if the selected result's indexer/link is bad.
-          const storedSelection = existingRequest.selectedTorrent as any;
-          const storedCandidates: any[] | undefined = storedSelection?.fallbackCandidates;
-          let storedTorrent = storedSelection;
-          if (storedSelection && typeof storedSelection === 'object' && 'fallbackCandidates' in storedSelection) {
-            const { fallbackCandidates: _candidates, ...rest } = storedSelection;
-            storedTorrent = rest;
-          }
-          const effectiveTorrent = adminSelectedTorrent || storedTorrent;
-
-          if (effectiveTorrent) {
-            const selectedTorrent = effectiveTorrent as any;
-            const torrentSource = adminSelectedTorrent ? 'admin' : 'user';
-
-            // Download the selected torrent directly
-            logger.info(`Request ${id} has ${torrentSource}-selected torrent, starting download`, {
-              requestId: id,
-              userId: existingRequest.userId,
-              adminId: req.user.sub,
-              type: existingRequest.type,
-              source: selectedTorrent.source,
-            });
-
-            // Handle ebook requests with Anna's Archive source differently
-            if (isEbookRequest && selectedTorrent.source === 'annas_archive') {
-              // Create download history record for Anna's Archive
-              const downloadHistory = await prisma.downloadHistory.create({
-                data: {
-                  requestId: existingRequest.id,
-                  indexerName: "Anna's Archive",
-                  torrentName: `${existingRequest.audiobook.title} - ${existingRequest.audiobook.author}.${selectedTorrent.format || 'epub'}`,
-                  torrentSizeBytes: null,
-                  qualityScore: selectedTorrent.score || 100,
-                  selected: true,
-                  downloadClient: 'direct',
-                  downloadStatus: 'queued',
-                },
-              });
-
-              // Store all download URLs for retry purposes
-              if (selectedTorrent.downloadUrls && selectedTorrent.downloadUrls.length > 0) {
-                await prisma.downloadHistory.update({
-                  where: { id: downloadHistory.id },
-                  data: {
-                    torrentUrl: JSON.stringify(selectedTorrent.downloadUrls),
-                  },
-                });
-              }
-
-              // Trigger direct download job for Anna's Archive
-              await jobQueue.addStartDirectDownloadJob(
-                existingRequest.id,
-                downloadHistory.id,
-                selectedTorrent.downloadUrl,
-                `${existingRequest.audiobook.title} - ${existingRequest.audiobook.author}.${selectedTorrent.format || 'epub'}`,
-                undefined
+        if (!result.ok) {
+          switch (result.code) {
+            case 'not_found':
+              return NextResponse.json(
+                { error: 'NotFound', message: 'Request not found' },
+                { status: 404 }
               );
-            } else {
-              // Trigger download job with pre-selected torrent (audiobook or indexer ebook).
-              // Only forward stored candidates when downloading the user's own
-              // pick — an admin-selected torrent came from a fresh search and
-              // the stored alternatives may not relate to it.
-              await jobQueue.addDownloadJob(
-                existingRequest.id,
+            case 'invalid_status':
+              return NextResponse.json(
                 {
-                  id: existingRequest.audiobook.id,
-                  title: existingRequest.audiobook.title,
-                  author: existingRequest.audiobook.author,
+                  error: 'InvalidStatus',
+                  message: `Request is not awaiting approval (current status: ${result.currentStatus})`,
+                  currentStatus: result.currentStatus,
                 },
-                selectedTorrent,
-                adminSelectedTorrent ? undefined : storedCandidates
+                { status: 400 }
               );
-            }
-
-            // Update status to 'downloading' and clear selectedTorrent
-            const updatedRequest = await prisma.request.update({
-              where: { id },
-              data: {
-                status: 'downloading',
-                selectedTorrent: null as any, // Clear after use
-              },
-              include: {
-                audiobook: true,
-                user: {
-                  select: {
-                    id: true,
-                    plexUsername: true,
-                  },
-                },
-              },
-            });
-
-            // Send notification for manual approval
-            await jobQueue.addNotificationJob(
-              'request_approved',
-              updatedRequest.id,
-              isEbookRequest ? `${existingRequest.audiobook.title} (Ebook)` : existingRequest.audiobook.title,
-              existingRequest.audiobook.author,
-              existingRequest.user.plexUsername || 'Unknown User'
-            ).catch((error) => {
-              logger.error('Failed to queue notification', { error: error instanceof Error ? error.message : String(error) });
-            });
-
-            logger.info(`Request ${id} approved by admin ${req.user.sub}, downloading ${torrentSource}-selected torrent`, {
-              requestId: id,
-              userId: updatedRequest.userId,
-              audiobookTitle: existingRequest.audiobook.title,
-              adminId: req.user.sub,
-              type: existingRequest.type,
-              torrentSource,
-            });
-
-            return NextResponse.json({
-              success: true,
-              message: adminSelectedTorrent
-                ? 'Request approved and download started with admin-selected torrent'
-                : 'Request approved and download started with pre-selected torrent',
-              request: updatedRequest,
-            });
-          } else {
-            // No pre-selected torrent - use automatic search
-            logger.info(`Request ${id} using automatic search`, {
-              requestId: id,
-              userId: existingRequest.userId,
-              adminId: req.user.sub,
-              type: existingRequest.type,
-            });
-
-            const updatedRequest = await prisma.request.update({
-              where: { id },
-              data: { status: 'pending' },
-              include: {
-                audiobook: true,
-                user: {
-                  select: {
-                    id: true,
-                    plexUsername: true,
-                  },
-                },
-              },
-            });
-
-            // Trigger appropriate search job based on request type
-            if (isEbookRequest) {
-              await jobQueue.addSearchEbookJob(updatedRequest.id, {
-                id: updatedRequest.audiobook.id,
-                title: updatedRequest.audiobook.title,
-                author: updatedRequest.audiobook.author,
-                asin: updatedRequest.audiobook.audibleAsin || undefined,
-              });
-            } else {
-              await jobQueue.addSearchJob(updatedRequest.id, {
-                id: updatedRequest.audiobook.id,
-                title: updatedRequest.audiobook.title,
-                author: updatedRequest.audiobook.author,
-                asin: updatedRequest.audiobook.audibleAsin || undefined,
-              });
-            }
-
-            // Send notification for manual approval
-            await jobQueue.addNotificationJob(
-              'request_approved',
-              updatedRequest.id,
-              isEbookRequest ? `${updatedRequest.audiobook.title} (Ebook)` : updatedRequest.audiobook.title,
-              updatedRequest.audiobook.author,
-              updatedRequest.user.plexUsername || 'Unknown User'
-            ).catch((error) => {
-              logger.error('Failed to queue notification', { error: error instanceof Error ? error.message : String(error) });
-            });
-
-            logger.info(`Request ${id} approved by admin ${req.user.sub}`, {
-              requestId: id,
-              userId: updatedRequest.userId,
-              audiobookTitle: updatedRequest.audiobook.title,
-              adminId: req.user.sub,
-              type: existingRequest.type,
-            });
-
-            return NextResponse.json({
-              success: true,
-              message: isEbookRequest
-                ? 'Ebook request approved and ebook search job triggered'
-                : 'Request approved and search job triggered',
-              request: updatedRequest,
-            });
+            case 'source_unavailable':
+              return selectionFailureResponse({ error: result.error, retryable: true });
+            case 'pick_rejected':
+              return rejectedSelectionResponse(result.message);
           }
-        } else {
-          // Deny: Change status to 'denied'
-          const updatedRequest = await prisma.request.update({
-            where: { id },
-            data: { status: 'denied' },
-            include: {
-              audiobook: true,
-              user: {
-                select: {
-                  id: true,
-                  plexUsername: true,
-                },
-              },
-            },
-          });
+        }
 
-          logger.info(`Request ${id} denied by admin ${req.user.sub}`, {
-            requestId: id,
-            userId: updatedRequest.userId,
-            audiobookTitle: updatedRequest.audiobook.title,
-            adminId: req.user.sub,
-          });
-
+        if (result.action === 'deny') {
           return NextResponse.json({
             success: true,
             message: 'Request denied',
-            request: updatedRequest,
+            request: result.request,
           });
         }
+
+        return NextResponse.json({
+          success: true,
+          message: approvalMessage(result),
+          ...(result.accessGranted ? { accessGranted: true } : {}),
+          ...(result.status === 'awaiting_release' ? { awaitingRelease: true } : {}),
+          ...(result.droppedPickReason ? { selectionDropped: result.droppedPickReason } : {}),
+          request: result.request,
+        });
       } catch (error) {
         logger.error('Failed to process approval action', {
-          error: error instanceof Error ? error.message : String(error)
+          error: errorForLog(error)
         });
+        if (tokenCaller) {
+          const { outcome, status } = thrownApprovalOutcome({
+            invalidBody: bodyUnreadable || error instanceof z.ZodError,
+            keptStatus: keptClaimStatus(error),
+          });
+          audit(outcome, status);
+        }
 
         if (error instanceof z.ZodError) {
           return NextResponse.json(
             {
               error: 'ValidationError',
               message: 'Invalid action. Must be "approve" or "deny"',
-              details: error.errors,
+              details: zodIssueDetails(error),
             },
             { status: 400 }
           );

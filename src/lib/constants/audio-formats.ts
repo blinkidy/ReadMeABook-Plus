@@ -8,7 +8,10 @@
 
 /**
  * All supported audio file extensions for audiobook detection and file organization.
- * Used by: file-organizer.ts, files-hash.ts
+ * Used by: file-organizer.ts, import-inventory.ts, files-hash.ts, bulk-import-scanner.ts,
+ * the filesystem browse, bulk-import execute and request download routes.
+ * Every CHAPTER_MERGE_FORMATS / METADATA_TAG_FORMATS entry must also be here.
+ * .opus imports like .ogg (no merge, no tagging, Plex coercion warns); .wma stays out.
  */
 export const AUDIO_EXTENSIONS = [
   '.m4b',
@@ -19,13 +22,15 @@ export const AUDIO_EXTENSIONS = [
   '.aax',
   '.flac',
   '.ogg',
+  '.opus',
+  '.aac',
 ] as const;
 
 /**
  * Audio formats supported by the chapter merger (FFmpeg concat + M4B output).
  * Formats here can be detected, probed, ordered, and merged into a single M4B.
  * Note: .aa/.aax excluded (DRM-protected, cannot be decoded by FFmpeg without keys).
- * Note: .ogg excluded (FFmpeg concat demuxer does not support Ogg container).
+ * Note: .ogg/.opus excluded (FFmpeg concat demuxer does not support Ogg container).
  */
 export const CHAPTER_MERGE_FORMATS = [
   '.mp3',
@@ -72,7 +77,7 @@ export type AudioFormat = TorrentTitleFormat | 'OTHER';
  * Plex audiobook-library recognized extensions.
  * Used by Plex format coercion to determine which formats are silently passed through.
  * Research-grounded — see issue #166 for context on Plex's silent-failure behavior.
- * Note: includes formats not yet in `AUDIO_EXTENSIONS` (.aac/.wav/.alac) for future-proofing.
+ * Note: includes formats not yet in `AUDIO_EXTENSIONS` (.wav/.alac) for future-proofing.
  */
 export const PLEX_COMPATIBLE_EXTENSIONS = [
   '.m4b',
@@ -88,15 +93,23 @@ export const PLEX_COMPATIBLE_EXTENSIONS = [
  * Unambiguous rename targets for Plex format coercion.
  * `.mp4` → `.m4b` always. `.m4a` → `.m4b` is conditional (single-file only) and handled in coercion logic.
  */
+/**
+ * Extensions Plex format coercion may rename (.m4a only as a single file). The
+ * organizer byte-compares same-size existing targets with these extensions, so
+ * a retry knows whether the file there is this import's copy (`identical`).
+ */
+export const COERCION_CANDIDATE_EXTENSIONS: readonly string[] = ['.mp4', '.m4a'];
+
 export const COERCION_RENAME_MAP: Record<string, string> = {
   '.mp4': '.m4b',
 };
 
 /**
  * DRM-protected formats that cannot be decoded without keys.
- * Plex format coercion logs a warning and skips these.
+ * Plex format coercion logs a warning and skips these; automatic search
+ * drops releases whose title marks them as one (drm-release.ts).
  */
-export const DRM_EXTENSIONS = ['.aa', '.aax'] as const;
+export const DRM_EXTENSIONS = ['.aa', '.aax', '.aaxc'] as const;
 
 /**
  * Formats that would require a full transcode to become Plex-compatible.
@@ -105,13 +118,15 @@ export const DRM_EXTENSIONS = ['.aa', '.aax'] as const;
 export const TRANSCODE_REQUIRED_EXTENSIONS = ['.ogg', '.opus', '.wma'] as const;
 
 /**
- * All supported ebook file extensions for ebook detection and file serving.
+ * The one list of ebook file extensions (detection, import, serving, delete),
+ * in the organizer's preference order when a folder holds several formats.
  */
 export const EBOOK_EXTENSIONS = [
   '.epub',
   '.pdf',
   '.mobi',
   '.azw3',
+  '.azw',
   '.fb2',
   '.cbz',
   '.cbr',

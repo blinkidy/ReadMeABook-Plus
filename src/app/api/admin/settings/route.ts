@@ -8,6 +8,11 @@ import { requireAuth, requireAdmin, AuthenticatedRequest } from '@/lib/middlewar
 import { prisma } from '@/lib/db';
 import { RMABLogger } from '@/lib/utils/logger';
 import { AUDIO_CODEC_PENALTY_KEY, parseAudioCodecPenalty } from '@/lib/utils/audio-codec';
+import { REQUESTER_TAG_SETTING_KEY } from '@/lib/constants/requester-tags';
+import { EXPLICIT_MARK_SETTING_KEY } from '@/lib/constants/explicit-mark';
+import { INDEXER_SERVER_TYPE_KEY, parseServerType } from '@/lib/utils/indexer-server-type';
+import { loadRequesterTagWarnings } from '@/lib/services/audiobookshelf/requester-tag-users';
+import { FILE_PLACEMENT_KEY, LINK_FALLBACK_KEY, METADATA_OPF_KEY, parseFilePlacement, parseLinkFallbackNote } from '@/lib/utils/library-placement';
 
 const logger = RMABLogger.create('API.Admin.Settings');
 
@@ -19,16 +24,17 @@ export async function GET(request: NextRequest) {
     const configs = await prisma.configuration.findMany();
     const configMap = new Map(configs.map((c) => [c.key, c.value]));
 
-    // Check if any local users exist (for validation)
+    // Check if any local users exist (for validation); soft-deleted users can't sign in
     const hasLocalUsers = (await prisma.user.count({
-      where: { authProvider: 'local' }
+      where: { authProvider: 'local', deletedAt: null }
     })) > 0;
 
-    // Check if any local admin users exist (for validation)
+    // Check if any local admin users exist (for validation); soft-deleted users can't sign in
     const hasLocalAdmins = (await prisma.user.count({
       where: {
         authProvider: 'local',
-        role: 'admin'
+        role: 'admin',
+        deletedAt: null
       }
     })) > 0;
 
@@ -47,6 +53,7 @@ export async function GET(request: NextRequest) {
       hasLocalUsers,
       hasLocalAdmins,
       audibleRegion: configMap.get('audible.region') || 'us',
+      audibleLanguageFilter: configMap.get('audible.language_filter') === 'true',
       plex: {
         url: configMap.get('plex_url') || '',
         token: maskValue('token', configMap.get('plex_token')),
@@ -57,7 +64,13 @@ export async function GET(request: NextRequest) {
         serverUrl: configMap.get('audiobookshelf.server_url') || '',
         apiToken: maskValue('api_token', configMap.get('audiobookshelf.api_token')),
         libraryId: configMap.get('audiobookshelf.library_id') || '',
+        ebookLibraryId: configMap.get('audiobookshelf.ebook_library_id') || '',
         triggerScanAfterImport: configMap.get('audiobookshelf.trigger_scan_after_import') === 'true',
+        tagRequester: configMap.get(REQUESTER_TAG_SETTING_KEY) === 'true',
+        // Computed whether or not tagging is on, so the box shows as soon as it is ticked (#232)
+        requesterTagWarnings: await loadRequesterTagWarnings(logger),
+        // Off when the key is absent (#542)
+        explicitMarkEnabled: configMap.get(EXPLICIT_MARK_SETTING_KEY) === 'true',
       },
       oidc: {
         enabled: configMap.get('oidc.enabled') === 'true',
@@ -81,6 +94,7 @@ export async function GET(request: NextRequest) {
       prowlarr: {
         url: configMap.get('prowlarr_url') || '',
         apiKey: maskValue('api_key', configMap.get('prowlarr_api_key')),
+        serverType: parseServerType(configMap.get(INDEXER_SERVER_TYPE_KEY)),
       },
       indexerOptions: {
         xheAacPenalty: parseAudioCodecPenalty(configMap.get(AUDIO_CODEC_PENALTY_KEY)),
@@ -142,6 +156,9 @@ export async function GET(request: NextRequest) {
         fileRenameTemplate: configMap.get('file_rename_template') || '{title}',
         fileChmod: configMap.get('file_chmod') || '664',
         dirChmod: configMap.get('dir_chmod') || '775',
+        filePlacement: parseFilePlacement(configMap.get(FILE_PLACEMENT_KEY)),
+        metadataOpfEnabled: configMap.get(METADATA_OPF_KEY) === 'true',
+        linkFallbackLast: parseLinkFallbackNote(configMap.get(LINK_FALLBACK_KEY)),
       },
       ebook: {
         // New granular source toggles (with migration from legacy ebook_sidecar_enabled)

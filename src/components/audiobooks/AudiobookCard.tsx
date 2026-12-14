@@ -9,9 +9,12 @@
 'use client';
 
 import React, { useState } from 'react';
-import Image from 'next/image';
+import { BookCover, type CoverTone } from '@/components/audiobooks/BookCover';
 import { AudiobookDetailsModal } from '@/components/audiobooks/AudiobookDetailsModal';
 import { Audiobook } from '@/lib/hooks/useAudiobooks';
+import { bookDisplayState } from '@/lib/constants/request-statuses';
+import { statusLabel } from '@/components/requests/StatusBadge';
+import { libraryAccessTone, type AccessOutcome, type LibraryAccess } from '@/components/audiobooks/LibraryAccessButton';
 
 interface AudiobookCardProps {
   audiobook: Audiobook;
@@ -22,29 +25,18 @@ interface AudiobookCardProps {
 }
 
 // Status configuration for elegant display
-const getStatusConfig = (audiobook: Audiobook) => {
-  if (audiobook.isAvailable || audiobook.requestStatus === 'completed') {
-    return { type: 'available', label: 'In Library', color: 'emerald' };
+const getStatusConfig = (
+  audiobook: Audiobook
+): { type: string; label: string; color: CoverTone } | null => {
+  switch (bookDisplayState(!!audiobook.isAvailable, audiobook.requestStatus)) {
+    case 'available': return { type: 'available', label: 'In Your Library', color: 'emerald' };
+    case 'downloaded': return { type: 'downloaded', label: statusLabel('downloaded'), color: 'emerald' };
+    case 'processing': return { type: 'processing', label: 'Processing', color: 'amber' };
+    case 'pending': return { type: 'pending', label: 'Requested', color: 'blue' };
+    case 'denied': return { type: 'denied', label: 'Denied', color: 'red' };
+    default: return null;
   }
-
-  const processingStatuses = ['downloading', 'processing', 'downloaded', 'awaiting_import'];
-  if (audiobook.requestStatus && processingStatuses.includes(audiobook.requestStatus)) {
-    return { type: 'processing', label: 'Processing', color: 'amber' };
-  }
-
-  const pendingStatuses = ['pending', 'awaiting_search', 'awaiting_release', 'searching', 'awaiting_approval'];
-  if (audiobook.requestStatus && pendingStatuses.includes(audiobook.requestStatus)) {
-    return { type: 'pending', label: 'Requested', color: 'blue' };
-  }
-
-  if (audiobook.requestStatus === 'denied') {
-    return { type: 'denied', label: 'Denied', color: 'red' };
-  }
-
-  return null;
 };
-
-const PLACEHOLDER_COVER = '/placeholder_cover.svg';
 
 export function AudiobookCard({
   audiobook,
@@ -54,14 +46,25 @@ export function AudiobookCard({
   const [showModal, setShowModal] = useState(false);
   const [localRequestStatus, setLocalRequestStatus] = useState<string | undefined>(undefined);
   const [localIsIgnored, setLocalIsIgnored] = useState<boolean | undefined>(undefined);
-  const [coverError, setCoverError] = useState(false);
+  // In the library with requester tags on: the caller's access state, updated after Request
+  const [localAccess, setLocalAccess] = useState<LibraryAccess | null | undefined>(undefined);
+  // Request on a library book made an ordinary request (the book left the library in between)
+  const [leftLibrary, setLeftLibrary] = useState(false);
 
   // Build a display-only audiobook with local overrides
   const displayAudiobook = localRequestStatus !== undefined
-    ? { ...audiobook, requestStatus: localRequestStatus }
+    ? { ...audiobook, requestStatus: localRequestStatus, ...(leftLibrary && { isAvailable: false }) }
     : audiobook;
   const status = getStatusConfig(displayAudiobook);
   const isIgnored = localIsIgnored !== undefined ? localIsIgnored : audiobook.isIgnored;
+  const access = localAccess !== undefined ? localAccess : audiobook.libraryAccess ?? null;
+
+  const applyAccess = (outcome: AccessOutcome) => {
+    if (outcome !== 'ordinary') return setLocalAccess(outcome);
+    setLeftLibrary(true);
+    setLocalAccess(null);
+    setLocalRequestStatus('pending');
+  };
 
   return (
     <>
@@ -75,53 +78,16 @@ export function AudiobookCard({
       >
         {/* Cover Container - The Hero */}
         <div className="relative">
-          {/* Cover Image with Premium Shadow */}
-          <div
-            className={`
-              relative overflow-hidden rounded-2xl
-              shadow-lg shadow-black/20 dark:shadow-black/40
-              group-hover:shadow-xl group-hover:shadow-black/25 dark:group-hover:shadow-black/50
-              transform group-hover:scale-[1.02] group-hover:-translate-y-1
-              transition-all duration-300 ease-out
-              ${squareCovers ? 'aspect-square' : 'aspect-[2/3]'}
-              ${status?.type === 'available' ? 'ring-2 ring-emerald-400/60 dark:ring-emerald-500/50' : ''}
-              ${status?.type === 'processing' ? 'ring-2 ring-amber-400/60 dark:ring-amber-500/50' : ''}
-            `}
+          <BookCover
+            coverUrl={audiobook.coverArtUrl}
+            squareCovers={squareCovers}
+            tone={status?.type === 'available' && access ? libraryAccessTone(access) : status?.color ?? null}
           >
-            {/* Cover Art */}
-            {audiobook.coverArtUrl && !coverError ? (
-              <Image
-                src={audiobook.coverArtUrl}
-                alt=""
-                fill
-                className="object-cover"
-                sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 20vw"
-                onError={() => setCoverError(true)}
-              />
-            ) : (
-              <Image
-                src={PLACEHOLDER_COVER}
-                alt=""
-                fill
-                className="object-cover"
-                sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 20vw"
-              />
-            )}
-
-            {/* Subtle Status Indicator */}
-            {status && (
-              <div className={`
-                absolute top-3 right-3 w-3 h-3 rounded-full
-                shadow-lg
-                ${status.type === 'available' ? 'bg-emerald-400' : ''}
-                ${status.type === 'processing' ? 'bg-amber-400 animate-pulse' : ''}
-                ${status.type === 'pending' ? 'bg-blue-400' : ''}
-                ${status.type === 'denied' ? 'bg-red-400' : ''}
-              `} />
-            )}
-
+            {status && <span className="sr-only">{status.type === 'available' && access
+              ? { request: 'Request access', requested: 'Access Requested', denied: 'Access Denied' }[access]
+              : status.label}</span>}
             {/* Rating Badge - Top Left, Elegant */}
-            {audiobook.rating && audiobook.rating > 0 && (
+            {audiobook.rating != null && audiobook.rating > 0 && (
               <div className="absolute top-3 left-3 flex items-center gap-1 px-2 py-1 rounded-lg bg-black/50 backdrop-blur-md text-white text-xs font-medium">
                 <svg className="w-3.5 h-3.5 text-amber-400" viewBox="0 0 20 20" fill="currentColor">
                   <path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z" />
@@ -169,7 +135,7 @@ export function AudiobookCard({
                 )}
               </div>
             )}
-          </div>
+          </BookCover>
         </div>
 
         {/* Metadata - Clean, Minimal */}
@@ -194,9 +160,14 @@ export function AudiobookCard({
         onIgnoreChange={(ignored) => setLocalIsIgnored(ignored)}
         isRequested={audiobook.isRequested || localRequestStatus !== undefined}
         requestStatus={displayAudiobook.requestStatus}
-        isAvailable={audiobook.isAvailable}
+        isAvailable={displayAudiobook.isAvailable}
+        requestId={audiobook.requestId}
+        requestedByUserId={audiobook.requestedByUserId}
         requestedByUsername={audiobook.requestedByUsername}
         hasReportedIssue={audiobook.hasReportedIssue}
+        plexGuid={audiobook.plexGuid}
+        libraryAccess={status?.type === 'available' ? access : null}
+        onLibraryAccessChange={applyAccess}
       />
     </>
   );

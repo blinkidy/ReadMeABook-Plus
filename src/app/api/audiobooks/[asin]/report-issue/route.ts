@@ -1,13 +1,15 @@
 /**
  * Component: Report Issue API
- * Documentation: documentation/backend/services/reported-issues.md
+ * Documentation: documentation/admin-features/request-deletion.md
  */
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth, AuthenticatedRequest } from '@/lib/middleware/auth';
 import { reportIssue, ReportedIssueError } from '@/lib/services/reported-issue.service';
 import { z } from 'zod';
+import { errorForLog, zodIssueDetails } from '@/lib/utils/zod-validation';
 import { RMABLogger } from '@/lib/utils/logger';
+import { readJsonBody } from '@/lib/utils/request-body';
 
 const logger = RMABLogger.create('API.ReportIssue');
 
@@ -16,6 +18,8 @@ const ReportIssueSchema = z.object({
   title: z.string().optional(),
   author: z.string().optional(),
   coverArtUrl: z.string().optional(),
+  /** The library item the card links to (a card owned through another edition, #639) */
+  plexGuid: z.string().min(1).max(500).optional(),
 });
 
 /**
@@ -36,16 +40,18 @@ export async function POST(
       }
 
       const { asin } = await params;
-      const body = await req.json();
-      const { reason, title, author, coverArtUrl } = ReportIssueSchema.parse(body);
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) return bodyResult.response;
+      const body = bodyResult.data;
+      const { reason, title, author, coverArtUrl, plexGuid } = ReportIssueSchema.parse(body);
 
-      const issue = await reportIssue(asin, req.user.id, reason, { title, author, coverArtUrl });
+      const issue = await reportIssue(asin, req.user.id, reason, { title, author, coverArtUrl, plexGuid });
 
       return NextResponse.json({ success: true, issue }, { status: 201 });
     } catch (error) {
       if (error instanceof z.ZodError) {
         return NextResponse.json(
-          { error: 'ValidationError', details: error.errors },
+          { error: 'ValidationError', details: zodIssueDetails(error) },
           { status: 400 }
         );
       }
@@ -58,7 +64,7 @@ export async function POST(
       }
 
       logger.error('Failed to report issue', {
-        error: error instanceof Error ? error.message : String(error),
+        error: errorForLog(error),
       });
       return NextResponse.json(
         { error: 'ServerError', message: 'Failed to report issue' },

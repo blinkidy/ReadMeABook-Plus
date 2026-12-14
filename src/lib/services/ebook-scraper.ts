@@ -9,6 +9,8 @@ import * as cheerio from 'cheerio';
 import fs from 'fs/promises';
 import path from 'path';
 import { RMABLogger } from '../utils/logger';
+import { capGraphemeUnits, capTitleAuthorBytes } from '../utils/path-component';
+import { trimTrailingSlashes } from '../utils/url';
 
 // Module-level logger (renamed to avoid shadowing function parameter 'logger')
 const moduleLogger = RMABLogger.create('EbookScraper');
@@ -64,7 +66,7 @@ async function fetchViaFlareSolverr(
   };
 
   const response = await axios.post<FlareSolverrResponse>(
-    `${flaresolverrUrl}/v1`,
+    `${trimTrailingSlashes(flaresolverrUrl)}/v1`,
     requestBody,
     {
       headers: { 'Content-Type': 'application/json' },
@@ -134,7 +136,7 @@ export async function testFlareSolverrConnection(
 
   try {
     // Test with a simple request to the configured Anna's Archive base URL
-    const testUrl = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+    const testUrl = `${trimTrailingSlashes(baseUrl)}/`;
     const html = await fetchViaFlareSolverr(testUrl, flaresolverrUrl, 30000);
     const responseTime = Date.now() - startTime;
 
@@ -329,7 +331,7 @@ export async function searchByAsin(
   try {
     // Build search URL with ASIN and optional format filter
     const formatParam = format && format !== 'any' ? `ext=${format}&` : '';
-    const searchUrl = `${baseUrl}/search?${formatParam}lang=${languageCode}&q=%22asin:${asin}%22`;
+    const searchUrl = `${trimTrailingSlashes(baseUrl)}/search?${formatParam}lang=${languageCode}&q=%22asin:${asin}%22`;
 
     moduleLogger.debug(`ASIN search URL: ${searchUrl}`);
 
@@ -425,7 +427,7 @@ export async function searchByTitle(
     const encodedTitle = encodeURIComponent(title);
 
     // Use Anna's Archive advanced search with specific term types
-    let searchUrl = `${baseUrl}/search?termtype_1=author&termval_1=${encodedAuthor}&termtype_2=title&termval_2=${encodedTitle}`;
+    let searchUrl = `${trimTrailingSlashes(baseUrl)}/search?termtype_1=author&termval_1=${encodedAuthor}&termtype_2=title&termval_2=${encodedTitle}`;
 
     // Add format filter if not 'any'
     if (format && format !== 'any') {
@@ -490,18 +492,28 @@ export async function searchByTitle(
   }
 }
 
+/** Anna's Archive (or FlareSolverr) could not be reached or answered with a challenge page */
+export class AnnasArchiveUnavailableError extends Error {
+  readonly name = 'AnnasArchiveUnavailableError';
+}
+
 /**
  * Step 3: Get slow download links from MD5 page (no waitlist only)
- * Exported for use by search-ebook processor
+ * Exported for use by search-ebook processor.
+ * By default any failure returns [] (search flows). With `throwOnError`, a fetch
+ * failure or challenge page throws AnnasArchiveUnavailableError, so callers can
+ * tell "source unreachable" from "no links".
  */
 export async function getSlowDownloadLinks(
   md5: string,
   baseUrl: string,
   logger?: RMABLogger,
-  flaresolverrUrl?: string
+  flaresolverrUrl?: string,
+  options: { throwOnError?: boolean } = {}
 ): Promise<string[]> {
+  const base = trimTrailingSlashes(baseUrl);
   try {
-    const md5Url = `${baseUrl}/md5/${md5}`;
+    const md5Url = `${base}/md5/${md5}`;
 
     moduleLogger.debug(`Fetching MD5 page: ${md5Url}`);
 
@@ -511,6 +523,7 @@ export async function getSlowDownloadLinks(
     // Check if we got a Cloudflare challenge page
     if (html.includes('challenge-running') || html.includes('cf-browser-verification')) {
       moduleLogger.warn('Appears to be Cloudflare challenge page');
+      if (options.throwOnError) throw new AnnasArchiveUnavailableError("Anna's Archive answered with a challenge page");
     }
 
     const $ = cheerio.load(html);
@@ -548,7 +561,7 @@ export async function getSlowDownloadLinks(
       if (linkText.includes('no waitlist') || parentText.includes('no waitlist')) {
         if (href) {
           // Convert relative URL to absolute
-          const fullUrl = href.startsWith('http') ? href : `${baseUrl}${href}`;
+          const fullUrl = href.startsWith('http') ? href : `${base}${href}`;
           slowLinks.push(fullUrl);
           moduleLogger.debug(`Added slow link (no waitlist): ${fullUrl}`);
         }
@@ -564,6 +577,13 @@ export async function getSlowDownloadLinks(
       `Failed to get slow links: ${error instanceof Error ? error.message : 'Unknown error'}`
     );
     moduleLogger.debug('Error getting slow links', { error: error instanceof Error ? error.message : String(error) });
+    if (options.throwOnError) {
+      throw error instanceof AnnasArchiveUnavailableError
+        ? error
+        : new AnnasArchiveUnavailableError(
+            `Anna's Archive could not be reached: ${error instanceof Error ? error.message : String(error)}`
+          );
+    }
     return [];
   }
 }
@@ -703,22 +723,24 @@ async function downloadFile(
  * Sanitize filename for e-book
  * Format: "[Title] - [Author].[format]"
  * Note: format should be the actual detected format (e.g., 'pdf', 'epub'), not 'any'
+ * At most 255 bytes: the title is cut first, the author kept whole when it can be (#474)
  */
 function sanitizeEbookFilename(title: string, author: string, format: string): string {
-  const sanitize = (str: string): string => {
-    return str
-      .replace(/[<>:"/\\|?*]/g, '') // Remove invalid chars
-      .replace(/\s+/g, ' ') // Collapse spaces
-      .trim()
-      .slice(0, 100); // Limit length
-  };
+  const sanitize = (str: string): string =>
+    capGraphemeUnits(
+      str
+        .replace(/[<>:"/\\|?*]/g, '') // Remove invalid chars
+        .replace(/\s+/g, ' ') // Collapse spaces
+        .trim(),
+      100, // Limit length, cut between characters
+    );
 
   const cleanTitle = sanitize(title);
   const cleanAuthor = sanitize(author);
   // Use the actual format passed in (should already be the detected format from URL)
   const cleanFormat = format.toLowerCase();
 
-  return `${cleanTitle} - ${cleanAuthor}.${cleanFormat}`;
+  return capTitleAuthorBytes(cleanTitle, cleanAuthor, ' - ', `.${cleanFormat}`);
 }
 
 /**

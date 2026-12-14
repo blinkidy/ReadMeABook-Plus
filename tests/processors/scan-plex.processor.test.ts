@@ -3,7 +3,10 @@
  * Documentation: documentation/backend/services/jobs.md
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createPrismaMock } from '../helpers/prisma';
 
 const prismaMock = createPrismaMock();
@@ -118,7 +121,8 @@ describe('processScanPlex', () => {
       },
     ]);
     prismaMock.audiobook.update.mockResolvedValue({});
-    prismaMock.request.update.mockResolvedValue({});
+    // The match completes the request with a compare-and-set: one row for this request id
+    prismaMock.request.updateMany.mockImplementation(async (a: { where: { id?: string } }) => ({ count: a.where.id ? 1 : 0 }));
 
     const matcher = await import('@/lib/utils/audiobook-matcher');
     vi.spyOn(matcher, 'findPlexMatch').mockResolvedValue({
@@ -134,8 +138,9 @@ describe('processScanPlex', () => {
     expect(result.success).toBe(true);
     expect(prismaMock.plexLibrary.create).toHaveBeenCalled();
     expect(prismaMock.plexLibrary.update).toHaveBeenCalled();
-    expect(prismaMock.request.update).toHaveBeenCalledWith(
+    expect(prismaMock.request.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
+        where: { id: 'req-1', status: { notIn: ['available', 'cancelled', 'denied', 'awaiting_approval'] } },
         data: expect.objectContaining({ status: 'available' }),
       })
     );
@@ -233,6 +238,10 @@ describe('processScanPlex', () => {
   });
 
   it('removes stale items and resets linked audiobooks and requests', async () => {
+    // Audio still on disk: back to downloaded (#214)
+    const keptFolder = await fs.mkdtemp(path.join(os.tmpdir(), 'rmab-scan-'));
+    onTestFinished(() => fs.rm(keptFolder, { recursive: true, force: true }));
+    await fs.writeFile(path.join(keptFolder, 'Stale Book.m4b'), 'audio');
     configMock.getBackendMode.mockResolvedValue('plex');
     configMock.getPlexConfig.mockResolvedValue({
       serverUrl: 'http://plex',
@@ -271,6 +280,7 @@ describe('processScanPlex', () => {
         {
           id: 'ab-1',
           title: 'Stale Book',
+          filePath: keptFolder,
           requests: [{ id: 'req-1', status: 'available' }],
         },
       ])
@@ -287,6 +297,7 @@ describe('processScanPlex', () => {
           title: 'Orphaned Book',
           plexGuid: null,
           absItemId: 'missing-guid',
+          filePath: keptFolder,
           requests: [{ id: 'req-2', status: 'available' }],
         },
       ]);
@@ -348,7 +359,8 @@ describe('processScanPlex', () => {
       },
     ] as any);
     prismaMock.audiobook.update.mockResolvedValue({});
-    prismaMock.request.update.mockResolvedValue({});
+    // The match completes the request with a compare-and-set (one row), then records the item
+    prismaMock.request.updateMany.mockImplementation(async (a: { where: { id?: string } }) => ({ count: a.where.id ? 1 : 0 }));
 
     const matcher = await import('@/lib/utils/audiobook-matcher');
     (matcher.findPlexMatch as ReturnType<typeof vi.fn>).mockResolvedValue({

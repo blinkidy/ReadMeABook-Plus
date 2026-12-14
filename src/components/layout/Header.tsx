@@ -5,7 +5,7 @@
 
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -13,6 +13,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/Button';
 import { VersionBadge } from '@/components/ui/VersionBadge';
 import { ChangePasswordModal } from '@/components/ui/ChangePasswordModal';
+import { ThemeSwitch } from '@/components/layout/ThemeSwitch';
 import { useSmartDropdownPosition } from '@/hooks/useSmartDropdownPosition';
 
 export function Header() {
@@ -25,6 +26,29 @@ export function Header() {
   const [headerSearch, setHeaderSearch] = useState('');
   const { containerRef, dropdownRef, positionAbove, style } =
     useSmartDropdownPosition(showUserMenu);
+  const userButtonRef = useRef<HTMLButtonElement>(null);
+
+  // While the user menu is open, an outside click or Escape closes it (#671); Escape refocuses the avatar button.
+  // The menu is portaled out of the button's container, so the button counts as inside: its click toggles it shut.
+  useEffect(() => {
+    if (!showUserMenu) return;
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as Node;
+      if (containerRef.current?.contains(target)) return;
+      if (dropdownRef.current && !dropdownRef.current.contains(target)) setShowUserMenu(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setShowUserMenu(false);
+      userButtonRef.current?.focus();
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showUserMenu, containerRef, dropdownRef]);
 
   // Check if user can change password (local users only)
   const canChangePassword = user?.authProvider === 'local';
@@ -117,6 +141,9 @@ export function Header() {
           Change Password
         </button>
       )}
+      <div className="border-y border-gray-100 dark:border-gray-700 my-1">
+        <ThemeSwitch />
+      </div>
       <button
         onClick={() => {
           logout();
@@ -145,14 +172,14 @@ export function Header() {
                 ReadMeABook
               </span>
             </Link>
-            {/* Hide version badge on mobile to prevent overlap */}
+            {/* Version badge: not on phones; from 1024 to 1279 px only its update dot (the inline nav needs the room) */}
             <div className="hidden sm:block flex-shrink-0">
-              <VersionBadge />
+              <VersionBadge compactAtLg />
             </div>
           </div>
 
           {/* Desktop Navigation */}
-          <nav className="hidden lg:flex items-center gap-6">
+          <nav className="hidden lg:flex items-center gap-5 xl:gap-6 whitespace-nowrap">
             <Link
               href="/"
               className="text-gray-700 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
@@ -183,6 +210,14 @@ export function Header() {
                 className="text-gray-700 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
               >
                 BookDate
+              </Link>
+            )}
+            {user && (
+              <Link
+                href="/library"
+                className="text-gray-700 dark:text-gray-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+              >
+                Library
               </Link>
             )}
             {user && (
@@ -245,6 +280,7 @@ export function Header() {
             {user ? (
               <div className="relative flex-shrink-0" ref={containerRef}>
                 <button
+                  ref={userButtonRef}
                   onClick={() => setShowUserMenu(!showUserMenu)}
                   className="flex items-center gap-2 hover:opacity-80 transition-opacity"
                 >
@@ -259,7 +295,7 @@ export function Header() {
                       {user.username.charAt(0).toUpperCase()}
                     </div>
                   )}
-                  <span className="hidden md:inline text-gray-700 dark:text-gray-300">
+                  <span className="hidden xl:inline text-gray-700 dark:text-gray-300">
                     {user.username}
                   </span>
                 </button>
@@ -341,6 +377,15 @@ export function Header() {
                   className="px-3 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-md transition-colors"
                 >
                   BookDate
+                </Link>
+              )}
+              {user && (
+                <Link
+                  href="/library"
+                  onClick={() => setShowMobileMenu(false)}
+                  className="px-3 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-md transition-colors"
+                >
+                  Library
                 </Link>
               )}
               {user && (

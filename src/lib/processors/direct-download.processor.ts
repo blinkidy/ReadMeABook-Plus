@@ -10,6 +10,8 @@ import { StartDirectDownloadPayload, MonitorDirectDownloadPayload, getJobQueueSe
 import { prisma } from '../db';
 import { getConfigService } from '../services/config.service';
 import { RMABLogger } from '../utils/logger';
+import { markRequestFailedUnlessStopped, updateRequestUnlessStopped } from '../utils/request-stop-guard';
+import { capFilenameBytes } from '../utils/path-component';
 import { extractDownloadUrl, ExtractedDownload } from '../services/ebook-scraper';
 import axios from 'axios';
 import { RMAB_USER_AGENT } from '../utils/user-agent';
@@ -57,16 +59,11 @@ export async function processStartDirectDownload(payload: StartDirectDownloadPay
   logger.info(`Starting direct download for request ${requestId}`);
 
   try {
-    // Update request status to downloading
-    await prisma.request.update({
-      where: { id: requestId },
-      data: {
-        status: 'downloading',
-        progress: 0,
-        downloadAttempts: { increment: 1 },
-        updatedAt: new Date(),
-      },
-    });
+    // Update request status to downloading, unless it was cancelled or deleted: then download nothing
+    if (!(await updateRequestUnlessStopped(requestId, { status: 'downloading', progress: 0, downloadAttempts: { increment: 1 } }))) {
+      logger.info(`Request ${requestId} is cancelled or deleted, not downloading`);
+      return { success: true, message: 'Request cancelled or deleted, download not started', requestId };
+    }
 
     // Update download history
     await prisma.downloadHistory.update({
@@ -186,14 +183,7 @@ export async function processStartDirectDownload(payload: StartDirectDownloadPay
       // All attempts failed
       logger.error(`All ${attemptsLimit} download attempts failed`);
 
-      await prisma.request.update({
-        where: { id: requestId },
-        data: {
-          status: 'failed',
-          errorMessage: downloadResult.error || 'All download attempts failed',
-          updatedAt: new Date(),
-        },
-      });
+      await markRequestFailedUnlessStopped(requestId, downloadResult.error || 'All download attempts failed');
 
       await prisma.downloadHistory.update({
         where: { id: downloadHistoryId },
@@ -211,23 +201,22 @@ export async function processStartDirectDownload(payload: StartDirectDownloadPay
       };
     }
 
-    // Download succeeded - update records and trigger organize
-    await prisma.request.update({
-      where: { id: requestId },
-      data: {
-        status: 'processing',
-        progress: 100,
-        updatedAt: new Date(),
-      },
-    });
+    // Download succeeded - update records and trigger organize (not for a request cancelled meanwhile)
+    const stillWanted = await updateRequestUnlessStopped(requestId, { status: 'processing', progress: 100 });
 
     await prisma.downloadHistory.update({
       where: { id: downloadHistoryId },
       data: {
         downloadStatus: 'completed',
         completedAt: new Date(),
+        downloadPath: downloadResult.filePath,
       },
     });
+
+    if (!stillWanted) {
+      logger.info(`Request ${requestId} was cancelled or deleted during the download, not importing it`);
+      return { success: true, message: 'Request cancelled or deleted, download not imported', requestId };
+    }
 
     // Get audiobook ID for organize job
     const request = await prisma.request.findUnique({
@@ -244,7 +233,11 @@ export async function processStartDirectDownload(payload: StartDirectDownloadPay
     await jobQueue.addOrganizeJob(
       requestId,
       request.audiobookId,
-      downloadResult.filePath!
+      downloadResult.filePath!,
+      undefined,
+      undefined,
+      undefined,
+      downloadHistoryId
     );
 
     logger.info(`Download complete, triggered organize job for ${downloadResult.filePath}`);
@@ -259,14 +252,7 @@ export async function processStartDirectDownload(payload: StartDirectDownloadPay
   } catch (error) {
     logger.error(`Error: ${error instanceof Error ? error.message : 'Unknown error'}`);
 
-    await prisma.request.update({
-      where: { id: requestId },
-      data: {
-        status: 'failed',
-        errorMessage: error instanceof Error ? error.message : 'Unknown error during download',
-        updatedAt: new Date(),
-      },
-    });
+    await markRequestFailedUnlessStopped(requestId, error instanceof Error ? error.message : 'Unknown error during download');
 
     await prisma.downloadHistory.update({
       where: { id: downloadHistoryId },
@@ -308,7 +294,8 @@ async function downloadFileWithProgress(
     });
 
     // Get content length if available
-    const contentLength = parseInt(response.headers['content-length'] || '0', 10);
+    // axios 1.20 types header values as string | number | boolean | string[] | AxiosHeaders
+    const contentLength = parseInt(String(response.headers['content-length'] ?? '0'), 10);
     if (contentLength > 0) {
       tracking.bytesTotal = contentLength;
     }
@@ -337,13 +324,15 @@ async function downloadFileWithProgress(
         logger.info(`Download progress: ${percent}% (${(bytesDownloaded / (1024 * 1024)).toFixed(1)} MB, ${speedMBps.toFixed(2)} MB/s)`);
         lastLogTime = now;
 
-        // Update database with progress (non-blocking, at most 1 in-flight at a time)
+        // Update database with progress (non-blocking, at most 1 in-flight at a time). Only while
+        // downloading: this write can land after the processing hand-off, where a percent under
+        // 100 reads "Merging chapters" (#216)
         if (now - lastDbUpdateTime >= PROGRESS_UPDATE_INTERVAL_MS && !dbUpdatePending) {
           lastDbUpdateTime = now;
           dbUpdatePending = true;
 
-          prisma.request.update({
-            where: { id: tracking.requestId },
+          prisma.request.updateMany({
+            where: { id: tracking.requestId, status: 'downloading' },
             data: {
               progress: Math.min(percent, 99), // Cap at 99% until fully complete
               updatedAt: new Date(),
@@ -434,7 +423,7 @@ export async function processMonitorDirectDownload(payload: MonitorDirectDownloa
     };
   }
 
-  // Update database with progress
+  // Update database with progress (only while downloading, see downloadFileWithProgress)
   const progress = download.bytesTotal > 0
     ? Math.min(99, Math.round((download.bytesDownloaded / download.bytesTotal) * 100))
     : 0;
@@ -445,8 +434,8 @@ export async function processMonitorDirectDownload(payload: MonitorDirectDownloa
     ? Math.round((download.bytesTotal - download.bytesDownloaded) / speed)
     : 0;
 
-  await prisma.request.update({
-    where: { id: requestId },
+  await prisma.request.updateMany({
+    where: { id: requestId, status: 'downloading' },
     data: {
       progress,
       updatedAt: new Date(),
@@ -498,12 +487,14 @@ export async function processMonitorDirectDownload(payload: MonitorDirectDownloa
 }
 
 /**
- * Sanitize filename for filesystem
+ * Sanitize filename for filesystem: at most 255 bytes, cut between
+ * characters, the extension kept whole (#474)
  */
 function sanitizeFilename(filename: string): string {
-  return filename
+  const clean = filename
     .replace(/[<>:"/\\|?*]/g, '') // Remove invalid chars
     .replace(/\s+/g, ' ') // Collapse spaces
-    .trim()
-    .substring(0, 200); // Limit length
+    .trim();
+  const ext = path.extname(clean);
+  return capFilenameBytes(clean.slice(0, clean.length - ext.length), ext);
 }

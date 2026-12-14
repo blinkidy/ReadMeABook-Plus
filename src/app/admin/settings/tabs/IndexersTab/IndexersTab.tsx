@@ -12,7 +12,8 @@ import { Input } from '@/components/ui/Input';
 import { IndexerManagement } from '@/components/admin/indexers/IndexerManagement';
 import { FlagConfigRow } from '@/components/admin/FlagConfigRow';
 import { IndexerFlagConfig } from '@/lib/utils/ranking-algorithm';
-import { useIndexersSettings } from './useIndexersSettings';
+import { listServerType, useIndexersSettings } from './useIndexersSettings';
+import { NEWZNAB_HINT } from '@/components/admin/indexers/newznab-hint';
 import type { Settings, SavedIndexerConfig } from '../../lib/types';
 
 interface IndexersTabProps {
@@ -20,12 +21,25 @@ interface IndexersTabProps {
   originalSettings: Settings | null;
   indexers: SavedIndexerConfig[];
   flagConfigs: IndexerFlagConfig[];
-  onChange: (settings: Settings) => void;
+  /** Takes an updater too: a test or fetch that ends later changes only the field it owns */
+  onChange: (settings: Settings | ((prev: Settings) => Settings)) => void;
   onIndexersChange: (indexers: SavedIndexerConfig[]) => void;
   onFlagConfigsChange: (configs: IndexerFlagConfig[]) => void;
   onValidationChange: (isValid: boolean) => void;
   onRefreshIndexers?: () => Promise<void>;
+  /** Clear the list on purpose (Prowlarr connection changed); defaults to onIndexersChange([]). */
+  onClearIndexers?: () => void;
+  /** False when the saved list could not be loaded: editing is locked until it loads. Default true. */
+  indexersLoaded?: boolean;
+  /** False until the saved flag rules loaded (a connection-change clear does not load them). Default true. */
+  flagsLoaded?: boolean;
+  /** A save of this tab is running */
+  saving?: boolean;
 }
+
+const LOCKED_NOTE =
+  'Your saved indexers could not be loaded from Prowlarr, so they cannot be edited yet (saving now would overwrite them). ' +
+  'Click "Test Connection" once Prowlarr is reachable to load them.';
 
 export function IndexersTab({
   settings,
@@ -37,6 +51,10 @@ export function IndexersTab({
   onFlagConfigsChange,
   onValidationChange,
   onRefreshIndexers,
+  onClearIndexers,
+  indexersLoaded = true,
+  flagsLoaded = true,
+  saving = false,
 }: IndexersTabProps) {
   const {
     testing,
@@ -44,17 +62,30 @@ export function IndexersTab({
     testConnection,
     showConnectionChangeConfirm,
     confirmConnectionChange,
+    keepIndexersOnConnectionChange,
     cancelConnectionChange,
     configuredIndexersCount,
+    applyServerType,
   } = useIndexersSettings({
     prowlarrUrl: settings.prowlarr.url,
     prowlarrApiKey: settings.prowlarr.apiKey,
     originalProwlarrUrl: originalSettings?.prowlarr.url ?? '',
     originalProwlarrApiKey: originalSettings?.prowlarr.apiKey ?? '',
     configuredIndexersCount: indexers.length,
+    indexersLoaded,
+    savedServerType: settings.prowlarr.serverType,
+    redetect: settings.prowlarr.redetect,
+    // Kept off the settings object when false, so a test alone leaves no unsaved change. Applied to
+    // the latest settings, so an edit made while the request ran is kept
+    onRedetectChange: (redetect) =>
+      onChange((prev) => (!!prev.prowlarr.redetect === redetect
+        ? prev
+        : { ...prev, prowlarr: { ...prev.prowlarr, redetect: redetect || undefined } })),
     onValidationChange,
     onRefreshIndexers,
-    onClearIndexers: () => onIndexersChange([]),
+    onClearIndexers: onClearIndexers ?? (() => onIndexersChange([])),
+    savedSnapshot: originalSettings,
+    saving,
   });
 
   // Auto-load indexers when component mounts if prowlarr is configured
@@ -92,6 +123,9 @@ export function IndexersTab({
           }}
           placeholder="http://localhost:9696"
         />
+        <p className="text-sm text-gray-500 dark:text-gray-400 mt-1 text-balance">
+          {NEWZNAB_HINT}
+        </p>
       </div>
 
       <div>
@@ -185,6 +219,13 @@ export function IndexersTab({
           mode="settings"
           initialIndexers={indexers}
           onIndexersChange={onIndexersChange}
+          lockedReason={indexersLoaded ? undefined : LOCKED_NOTE}
+          onIndexersFetched={() => {
+            // Prowlarr answered: try loading the saved list too, which unlocks editing
+            if (!indexersLoaded) void onRefreshIndexers?.();
+          }}
+          onServerTypeFetched={applyServerType}
+          serverType={listServerType(settings.prowlarr.serverType, settings.prowlarr.redetect)}
         />
       </div>
 
@@ -231,6 +272,12 @@ export function IndexersTab({
           </p>
         </div>
 
+        {indexersLoaded && !flagsLoaded && (
+          <p role="status" className="text-sm text-amber-700 dark:text-amber-300 mb-3">
+            Your saved flag rules are kept. Click &quot;Test Connection&quot; after saving to load and edit them.
+          </p>
+        )}
+        <fieldset disabled={!indexersLoaded || !flagsLoaded} className="m-0 min-w-0 border-0 p-0">
         {flagConfigs.length > 0 && (
           <div className="space-y-3 mb-4">
             {flagConfigs.map((config, index) => (
@@ -265,6 +312,7 @@ export function IndexersTab({
             No flag rules configured. Flag bonuses/penalties are optional.
           </p>
         )}
+        </fieldset>
       </div>
 
       {/* Confirmation modal for Prowlarr connection change */}
@@ -273,7 +321,15 @@ export function IndexersTab({
         onClose={cancelConnectionChange}
         onConfirm={confirmConnectionChange}
         title="Prowlarr Connection Change"
-        message={`Changing your Prowlarr connection will remove your ${configuredIndexersCount} configured indexer${configuredIndexersCount === 1 ? '' : 's'}. Indexer IDs are specific to each Prowlarr instance, so existing configurations cannot be preserved. You will need to re-add indexers from the new instance after saving.`}
+        // The list could not be loaded: most often Prowlarr just moved, so offer to keep it
+        secondaryText={indexersLoaded ? undefined : 'Keep saved indexers'}
+        onSecondary={indexersLoaded ? undefined : keepIndexersOnConnectionChange}
+        message={indexersLoaded
+          ? `Changing your Prowlarr connection will remove your ${configuredIndexersCount} configured indexer${configuredIndexersCount === 1 ? '' : 's'}. Indexer IDs are specific to each Prowlarr instance, so existing configurations cannot be preserved. You will need to re-add indexers from the new instance after saving.`
+          : 'Your saved indexers could not be loaded, so they are not shown. If this is the same Prowlarr at a new address, '
+            + 'choose "Keep saved indexers": they are loaded from the new address after you save. If it is a different '
+            + 'Prowlarr instance, choose "Continue" to remove them (indexer IDs are specific to each instance) and re-add '
+            + 'indexers from the new instance. Flag rules are kept either way.'}
         confirmText="Continue"
         cancelText="Cancel"
         variant="danger"

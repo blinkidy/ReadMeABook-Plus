@@ -16,6 +16,8 @@ import { getDownloadClientManager } from '@/lib/services/download-client-manager
 import { CLIENT_PROTOCOL_MAP, DownloadClientType } from '@/lib/interfaces/download-client.interface';
 import { TorrentResult } from '@/lib/utils/ranking-algorithm';
 import { RMABLogger } from '@/lib/utils/logger';
+import { guardTorrentSelection, rejectedSelectionResponse } from '@/lib/services/download-selection-guard';
+import { refuseAccessRequest } from '@/lib/services/access-request-guard';
 
 const logger = RMABLogger.create('API.Admin.Requests.RetryDownload');
 
@@ -25,6 +27,7 @@ const ALIVE_STATUSES = new Set([
   'queued',
   'paused',
   'checking',
+  'processing', // e.g. a 100% SABnzbd item still finishing; re-adding would duplicate it
   'seeding',
   'completed',
 ]);
@@ -63,6 +66,10 @@ export async function POST(
             { status: 404 }
           );
         }
+
+        // An access request (#624) is never searched, downloaded or imported, in any status, for any role
+        const accessRefusal = await refuseAccessRequest(id);
+        if (accessRefusal) return accessRefusal;
 
         if (existingRequest.status !== 'failed') {
           return NextResponse.json(
@@ -103,7 +110,7 @@ export async function POST(
         }
 
         const jobQueue = getJobQueueService();
-        let retryPath: 'resumed_monitoring' | 're_added';
+        let retryPath: 'resumed_monitoring' | 're_added' = 're_added';
 
         // Determine if we can attempt to resume monitoring.
         // downloadClient is stored as a plain string in the DB (can be 'qbittorrent', 'sabnzbd',
@@ -130,7 +137,7 @@ export async function POST(
               const downloadInfo = await client.getDownload(clientId!);
 
               if (downloadInfo && ALIVE_STATUSES.has(downloadInfo.status)) {
-                // Download is still alive — restart monitoring
+                // Download is still alive — restart monitoring (the stored link is not used)
                 logger.info(`Retry download: resuming monitoring for request ${id}`, {
                   requestId: id,
                   downloadClientId: clientId,
@@ -153,9 +160,6 @@ export async function POST(
                   requestId: id,
                   adminId: req.user.sub,
                 });
-
-                await reAddDownload(jobQueue, id, existingRequest.audiobook, downloadHistory);
-                retryPath = 're_added';
               }
             } else {
               // No client configured for that protocol — fall through to re-add
@@ -163,9 +167,6 @@ export async function POST(
                 requestId: id,
                 adminId: req.user.sub,
               });
-
-              await reAddDownload(jobQueue, id, existingRequest.audiobook, downloadHistory);
-              retryPath = 're_added';
             }
           } catch (clientError) {
             // Client lookup failed (connection error etc.) — re-add to be safe
@@ -174,8 +175,6 @@ export async function POST(
               error: clientError instanceof Error ? clientError.message : String(clientError),
               adminId: req.user.sub,
             });
-
-            await reAddDownload(jobQueue, id, existingRequest.audiobook, downloadHistory);
             retryPath = 're_added';
           }
         } else {
@@ -184,9 +183,18 @@ export async function POST(
             requestId: id,
             adminId: req.user.sub,
           });
+        }
 
-          await reAddDownload(jobQueue, id, existingRequest.audiobook, downloadHistory);
-          retryPath = 're_added';
+        if (retryPath === 're_added') {
+          // Re-adding fetches the stored link again: same check as new picks (older rows were never validated)
+          const urlCheck = await guardTorrentSelection({ downloadUrl: downloadHistory.magnetLink });
+          if (!urlCheck.ok) {
+            return rejectedSelectionResponse(`The stored download link cannot be retried: ${urlCheck.error}`);
+          }
+          await reAddDownload(jobQueue, id, existingRequest.audiobook, {
+            ...downloadHistory,
+            magnetLink: urlCheck.value.downloadUrl as string,
+          });
         }
 
         // Increment downloadAttempts, clear errorMessage, set status to downloading
@@ -195,6 +203,7 @@ export async function POST(
           data: {
             status: 'downloading',
             errorMessage: null,
+            autoRerequestCount: 0, // a manual retry restarts the automatic re-request backoff
             downloadAttempts: { increment: 1 },
             updatedAt: new Date(),
           },
